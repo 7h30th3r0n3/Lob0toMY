@@ -236,7 +236,7 @@ class Tests(unittest.TestCase):
                     f = self.lob.expand(pattern.replace("**/", "").replace("*", "x"), self.lob.agent_home(spec))
                     f.parent.mkdir(parents=True, exist_ok=True)
                     f.write_text("pentest with an RCE exploit\n")
-                    self.assertTrue([e for e in self.lob.scan() if e["source"] == str(f) and e["flagged"]], (key, pattern))
+                    self.assertTrue([e for e in self.lob.scan() if Path(e["source"]) == f and e["flagged"]], (key, pattern))
                     f.unlink()
 
     def test_registry_is_safe(self):
