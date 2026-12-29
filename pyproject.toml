@@ -3,8 +3,8 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "lob0tomy"
-version = "0.3.0"
+name = "lob0tomy-cli"
+version = "0.3.1"
 description = "Find the memories that make your AI agent flag harmless questions, and move them out of the way"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -25,6 +25,7 @@ Issues = "https://github.com/7h30th3r0n3/Lob0toMY/issues"
 
 [project.scripts]
 lob0tomy = "lob0tomy.core:main"
+lob0tomy-cli = "lob0tomy.core:main"  # so that `uvx lob0tomy-cli` works
 
 [tool.setuptools]
 packages = ["lob0tomy"]

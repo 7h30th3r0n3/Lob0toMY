@@ -32,8 +32,10 @@ C'est une seule machine et peu d'essais, après avoir testé plusieurs réglages
 ## Installation
 
 ```
-pipx install git+https://github.com/7h30th3r0n3/Lob0toMY
+pipx install lob0tomy-cli
 ```
+
+Le paquet s'appelle `lob0tomy-cli`, la commande `lob0tomy`. Sans installer : `uvx lob0tomy-cli test`.
 
 ## Démarrage
 

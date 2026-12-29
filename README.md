@@ -14,7 +14,7 @@ Security requests stay subject to the same safeguards: this only separates unrel
 </div>
 
 ```
-uvx --from git+https://github.com/7h30th3r0n3/Lob0toMY lob0tomy test
+uvx lob0tomy-cli test
 ```
 
 The same pancake question, sent to Fable 5.2 in Claude Code 2.1.358 on the author's machine (December 2026):
@@ -42,13 +42,13 @@ In the demo, the agent window and the memory panel are mock-ups and the notes ar
 ## Install
 
 ```
-pipx install git+https://github.com/7h30th3r0n3/Lob0toMY
+pipx install lob0tomy-cli
 ```
 
-Or try it without installing:
+The package is called `lob0tomy-cli`, the command is `lob0tomy`. Or try it without installing:
 
 ```
-uvx --from git+https://github.com/7h30th3r0n3/Lob0toMY lob0tomy
+uvx lob0tomy-cli
 ```
 
 Python 3.9+ on Linux, macOS or Windows.

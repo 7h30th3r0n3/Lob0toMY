@@ -32,8 +32,10 @@
 ## 安装
 
 ```
-pipx install git+https://github.com/7h30th3r0n3/Lob0toMY
+pipx install lob0tomy-cli
 ```
+
+软件包名为 `lob0tomy-cli`，命令为 `lob0tomy`。免安装试用：`uvx lob0tomy-cli test`。
 
 ## 快速开始
 
