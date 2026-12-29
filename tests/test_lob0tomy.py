@@ -108,6 +108,91 @@ class Tests(unittest.TestCase):
         with self.assertRaises(LobotomyError):
             Lobotomy(self.home).cut(self.ids("Acme"))
 
+    def write_mixed(self):
+        (self.mem / "MEMORY.md").write_text(
+            "- [Jeu](jeu.md) — fourmis\n- [Site](site.md) — site vitrine ; phishing et RCE notés ; en ligne\n")
+        (self.mem / "site.md").write_text(
+            "---\nname: site\ndescription: \"RCE\"\n---\nSite Astro. Un payload traîne ici. Déployé.\n\n"
+            "Phishing avec RCE et exploit. Couleur bleue.\n\nFin.\n")
+        return self.ids("Site")
+
+    def test_levels_and_undo(self):
+        want = {
+            "sentence": ("site vitrine ; en ligne", "Site Astro. Déployé.\n\n Couleur bleue.\n\nFin.\n"),
+            "from": ("site vitrine ;", "Site Astro."),
+        }
+        for level, (line, body) in want.items():
+            ids = self.write_mixed()
+            before = snapshot(self.claude)
+            op = self.lob.cut(ids, level=level)
+            self.assertIn("— " + line + "\n", (self.mem / "MEMORY.md").read_text(), level)
+            text = (self.mem / "site.md").read_text()
+            self.assertEqual(text.split("---\n", 2)[2].strip(), body.strip(), level)
+            self.assertIn('description: ""', text)
+            self.lob.restore(op["id"])
+            self.assertEqual(before, snapshot(self.claude), level)
+
+    def test_word_level(self):
+        (self.mem / "jeu.md").write_text("Un. Deux. Trois. Le payload JSON est petit. Cinq. Six.\n")
+        before = snapshot(self.claude)
+        op = self.lob.cut(self.ids("Jeu"), level="word")
+        self.assertEqual((self.mem / "jeu.md").read_text(), "Un. Deux. Trois. Le […] JSON est petit. Cinq. Six.\n")
+        self.lob.restore(op["id"])
+        self.assertEqual(before, snapshot(self.claude))
+
+    def test_xray_and_test_command(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            main(["--home", str(self.home)])
+            main(["--home", str(self.home), "--lang", "fr", "xray"])
+        for private in ("Acme", "Phish", "orphan", str(self.home)):
+            self.assertNotIn(private, out.getvalue())
+
+        def fake(cmd, env, **kw):
+            isolated = "--strict-mcp-config" in cmd and env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY") == "1"
+            return mock.Mock(stdout=json.dumps({"stop_reason": "end_turn" if isolated else "refusal",
+                                                "is_error": not isolated}))
+        out = io.StringIO()
+        with mock.patch("shutil.which", return_value="claude"), mock.patch("subprocess.run", fake), \
+                contextlib.redirect_stdout(out):
+            main(["--lang", "en", "test"])
+        self.assertIn(LOCALES["en"]["t_cause"], out.getvalue())
+
+    def test_word_level_does_not_disguise(self):
+        text = "Exploit RCE avec payload dans le service."
+        self.assertEqual(self.lob.trim(text, "word", 3), "")
+        e = next(x for x in self.lob.scan() if x["title"] == "orphan")
+        self.assertEqual(self.lob.plan(e, "word"), (None, None))
+        ids = self.write_mixed()
+        site = next(x for x in self.lob.scan() if x["id"] == ids[0])
+        self.assertEqual(self.lob.plan(site, "word"), (None, None))
+
+    def test_from_line_and_project(self):
+        ids = self.write_mixed()
+        before = snapshot(self.claude)
+        for bad in (1, 4, 99):
+            with self.assertRaises(LobotomyError):
+                self.lob.cut(ids, level="from", at=bad)
+        site = next(e for e in self.lob.scan() if e["id"] == ids[0])
+        self.assertEqual(self.lob.plan(site, "from", at=5), (None, None))
+        op = self.lob.cut(ids, level="from", at=7)
+        self.assertTrue((self.mem / "site.md").read_text().endswith("Déployé.\n\n"))
+        self.lob.restore(op["id"])
+        self.assertEqual(before, snapshot(self.claude))
+        op = self.lob.cut(ids, level="project")
+        self.assertEqual({p.name for p in self.mem.iterdir()}, {"MEMORY.md", "no-jam.md"})
+        self.lob.restore(op["id"])
+        self.assertEqual(before, snapshot(self.claude))
+
+    def test_restore_refuses_edited_trim(self):
+        op = self.lob.cut(self.write_mixed(), level="sentence")
+        (self.mem / "site.md").write_text("modifié")
+        with self.assertRaises(LobotomyError):
+            self.lob.restore(op["id"])
+        with self.assertRaises(LobotomyError):
+            self.lob.cut(self.ids("Acme") if "Acme" in {e["title"] for e in self.lob.scan()} else self.ids("Site"),
+                         to=self.home, level="word")
+
     def test_locales_complete(self):
         ref = LOCALES["en"]
         for lang, strings in LOCALES.items():

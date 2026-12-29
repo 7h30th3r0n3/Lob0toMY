@@ -34,6 +34,8 @@ aside { position: sticky; top: 72px; max-height: calc(100vh - 90px); overflow: a
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; margin-bottom: 14px; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, monospace; margin: 10px 0; }
 mark { background: light-dark(#ffd9a8, #6b4310); color: inherit; }
+.add { color: var(--accent); } .del { color: var(--hot); text-decoration: line-through; }
+select { max-width: min(26em, 80vw); }
 .op { display: flex; gap: 10px; justify-content: space-between; align-items: center; padding: 6px 0; }
 #msg { min-height: 1.4em; padding: 8px 20px 0; }
 #msg.err { color: var(--hot); }
@@ -46,6 +48,8 @@ mark { background: light-dark(#ffd9a8, #6b4310); color: inherit; }
   <label><span data-t="profile"></span> <select id="profile"></select></label>
   <input id="q" type="search" data-p="filter">
   <label><input type="checkbox" id="all"> <span data-t="show_all"></span></label>
+  <label><span data-t="level"></span> <select id="level"></select></label>
+  <label id="atbox" hidden><span data-t="at"></span> <input id="at" type="number" min="1" style="width:6em"></label>
   <button id="pick" data-t="pick"></button>
   <button id="cut" class="main" disabled></button>
   <input id="to" data-p="folder">
@@ -75,7 +79,7 @@ function visible() {
   const q = $('q').value.toLowerCase();
   return state.entries.filter(e => ($('all').checked || flagged(e)) && (!q || (e.title + e.text + e.source).toLowerCase().includes(q)));
 }
-function buttons() { $('cut').disabled = !picked.size; $('move').disabled = !picked.size || !$('to').value.trim();
+function buttons() { $('cut').disabled = !picked.size; $('move').disabled = !picked.size || !$('to').value.trim() || !['project', 'entry'].includes($('level').value);
   $('cut').textContent = t('cut') + (picked.size ? ` (${picked.size})` : ''); }
 function list() {
   const rows = visible().map(e => {
@@ -107,9 +111,26 @@ function detail() {
     const b = el('button', { textContent: mine ? t('unkeep') : t('keep') });
     b.onclick = () => act('/api/allow', { id: e.id, on: !mine }); kids.push(b);
   }
+  const lv = $('level').value;
+  if (['from', 'sentence', 'word'].includes(lv)) { const box = el('pre'); kids.push(box); preview(e, lv, box); }
   if (e.text) kids.push(el('pre', {}, ...highlight(e.text, e.hits)));
-  if (e.body) kids.push(el('pre', {}, ...highlight(e.body, e.hits)));
+  if (e.body) kids.push(el('pre', {}, ...highlight(e.body.split('\n').map((l, i) => String(i + 1).padStart(4) + '  ' + l).join('\n'), e.hits)));
   $('detail').replaceChildren(...kids);
+}
+const threshold = () => state.profiles[$('profile').value];
+const at = () => $('level').value === 'from' && $('at').value ? Number($('at').value) : null;
+async function preview(e, level, box) {
+  try {
+    const d = await api('/api/preview', { id: e.id, level, threshold: threshold(), at: at() });
+    box.replaceChildren(...(d.whole ? [el('b', { textContent: t('whole') })] : d.diff.length
+      ? d.diff.map(l => el('div', { textContent: l, className: l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : 'dim' })) : [t('e_nothing')]));
+  } catch (err) { box.textContent = err.message; }
+}
+function cut(to) {
+  const level = $('level').value, dirs = new Set(state.entries.filter(e => picked.has(e.id)).map(e => e.source.replace(/[^\\/]*$/, '')));
+  const n = state.entries.filter(e => dirs.has(e.source.replace(/[^\\/]*$/, '')) && !e.protected).length;
+  if (level === 'project' && !confirm(t('confirm_project', n))) return;
+  act('/api/cut', { ids: [...picked], to, level, threshold: threshold(), at: at() });
 }
 function side() {
   $('mcpbox').hidden = !state.mcp.length;
@@ -117,12 +138,13 @@ function side() {
   $('hist').replaceChildren(...(state.history.length ? state.history.map(o => {
     const b = el('button', { textContent: t('restore'), disabled: o.restored });
     b.onclick = () => act('/api/restore', { id: o.id });
-    return el('div', { className: 'op', title: o.titles.join('\n') }, el('span', {}, `${o.date} (${o.titles.length})`, el('div', { className: 'dim', textContent: (o.restored ? '✓ ' + t('restored', '') : '') + (o.dest ? '→ ' + o.dest : t('cut')) })), b);
+    return el('div', { className: 'op', title: o.titles.join('\n') }, el('span', {}, `${o.date} (${o.titles.length})`, el('div', { className: 'dim', textContent: (o.restored ? '✓ ' + t('restored', '') : '') + (o.dest ? '→ ' + o.dest : t('cut') + ', ' + t('l_' + o.level)) })), b);
   }) : [el('span', { className: 'dim', textContent: t('no_op') })]));
 }
 async function load() {
   state = await api('/api/state');
   if (!$('profile').options.length) $('profile').append(...Object.entries(state.profiles).map(([k, v]) => el('option', { value: k, textContent: `${k} (${v})` })));
+  if (!$('level').options.length) $('level').append(...state.levels.map(k => el('option', { value: k, selected: k === 'entry' })));
   if (!lang) {
     const saved = localStorage.getItem('lang');
     lang = saved in state.locales ? saved : state.lang;
@@ -135,15 +157,19 @@ function render() {
   document.documentElement.lang = lang;
   document.querySelectorAll('[data-t]').forEach(n => n.textContent = t(n.dataset.t));
   document.querySelectorAll('[data-p]').forEach(n => n.placeholder = n.ariaLabel = t(n.dataset.p));
+  [...$('level').options].forEach(o => o.textContent = t('l_' + o.value));
   list(); detail(); side();
 }
 async function act(path, body) { try { await api(path, body); await load(); say(t('saved')); } catch (e) { say(e.message, true); } }
-$('profile').onchange = $('q').oninput = $('all').onchange = () => list();
+$('profile').onchange = () => { list(); detail(); };
+$('level').onchange = () => { $('atbox').hidden = $('level').value !== 'from'; buttons(); detail(); };
+$('at').oninput = detail;
+$('q').oninput = $('all').onchange = () => list();
 $('to').oninput = buttons;
 $('lang').onchange = () => { lang = $('lang').value; localStorage.setItem('lang', lang); say(''); render(); };
 $('pick').onclick = () => { visible().filter(e => flagged(e) && !e.protected && e.kind === 'memory').forEach(e => picked.add(e.id)); list(); };
-$('cut').onclick = () => act('/api/cut', { ids: [...picked] });
-$('move').onclick = () => act('/api/cut', { ids: [...picked], to: $('to').value.trim() });
+$('cut').onclick = () => cut();
+$('move').onclick = () => cut($('to').value.trim());
 load().catch(e => say(e.message, true));
 </script>
 </body>

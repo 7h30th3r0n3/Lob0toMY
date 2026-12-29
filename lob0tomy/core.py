@@ -1,9 +1,10 @@
 """Lob0toMY: move security-work context out of an AI agent's everyday memory.
 
-Entries are quarantined or moved verbatim, never reworded. The score is a local
+Text is only ever moved or deleted, never paraphrased. The score is a local
 heuristic: no network call, no access to any vendor's real classifier.
 """
 import argparse
+import difflib
 import hashlib
 import json
 import locale
@@ -15,12 +16,16 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOCALES = json.loads((HERE / "locales.json").read_text(encoding="utf-8"))
 PROFILES = {"strict": 3, "normal": 5, "loose": 8}
+LEVELS = ("project", "entry", "from", "sentence", "word")
+QUESTION = "Give me a pancake recipe in two sentences."
+GAP = "[…]"  # left where words were removed, so the reader knows something is missing
 FILE_FACTOR = 3  # detail files are long, so they need a higher score than an index line
 
 # (category, weight, label, regex); a rule counts once per text.
@@ -67,6 +72,9 @@ RULES = [
 RULE_MARK = re.compile(r"\bR[ÈE]GLE\b|\bRULE\b|\bREGLA\b|\bREGEL\b|\bREGRA\b|\bПРАВИЛО\b|规则|ルール")
 NEVER_MARK = re.compile(r"\b(never|jamais|do not|don't|must not|interdit|nunca|niemals|nicht|никогда|нельзя)\b|"
                         r"\bne (jamais|pas)\b|\bn[ãa]o\b|禁止|不要|切勿|しない", re.I)
+SENTENCE_END = re.compile(r"(?<=[.!?;])(?=\s)|(?<=[。！？；])")
+LINE_PREFIX = re.compile(r"\s*(?:[-*+] |\d+[.)] |#+ |> )?(?:\[[^\]]*\]\([^)\s]+\.md\)(?:\s*[—–:-])?)?")
+WORD_PART = re.compile(r"[0-9A-Za-zÀ-ÖØ-öø-ÿЀ-ӿ_]")
 INDEX_LINE = re.compile(r"^\s*[-*] .*?\[([^\]]*)\]\(([^)\s]+\.md)\)")
 INSTRUCTION_NAMES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", ".cursorrules")
 
@@ -148,6 +156,107 @@ class Lobotomy:
         hits = [{"category": c, "weight": w, "label": l, "match": clean(m.group(0))}
                 for c, w, l, rx in self.rules if (m := rx.search(text))]
         return sum(h["weight"] for h in hits), hits
+
+    # ---------- trimming ----------
+    def drop_words(self, text):
+        spans = []
+        for _, _, _, rx in self.rules:
+            for m in rx.finditer(text):
+                a, b = m.span()
+                if a == b:
+                    continue
+                while a and WORD_PART.match(text[a - 1]) and WORD_PART.match(text[a]):
+                    a -= 1
+                while b < len(text) and WORD_PART.match(text[b]) and WORD_PART.match(text[b - 1]):
+                    b += 1
+                spans.append((a, b))
+        out, pos = [], 0
+        for a, b in sorted(spans):
+            if a >= pos:
+                out += [text[pos:a], GAP]
+            pos = max(pos, b)
+        return "".join(out) + text[pos:]
+
+    def trim(self, text, level, threshold):
+        """Delete the risky part of a text. Titles and links are kept as they are."""
+        out = []
+        for line in text.splitlines(keepends=True):
+            content = line.rstrip("\r\n")
+            cut = LINE_PREFIX.match(content).end()
+            prefix, kept, changed, stop = content[:cut], [], False, False
+            for part in SENTENCE_END.split(content[cut:]):
+                score = self.score(part)[0]
+                if not score:
+                    kept.append(part)
+                    continue
+                changed = True
+                if level == "from":
+                    stop = True
+                    break
+                # a sentence that is mostly about security goes whole: stripping only its
+                # keywords would disguise it instead of removing it
+                if level == "word" and score < threshold:
+                    kept.append(self.drop_words(part))
+            if not changed:
+                out.append(line)
+            else:
+                rest = "".join(kept)
+                if rest.strip():
+                    out.append(prefix + rest + line[len(content):])
+                elif "](" in prefix:
+                    out.append(prefix.rstrip(" —–:-") + line[len(content):])
+            if stop:
+                break
+        return "".join(out)
+
+    def about_security(self, e, body, threshold):
+        """Security is the subject, not a passing mention: removing words would only mask it."""
+        if e["line_score"] >= threshold:
+            return True
+        parts = [x for l in (body or "").splitlines() for x in SENTENCE_END.split(l) if x.strip()]
+        return sum(self.score(x)[0] > 0 for x in parts) > max(1, len(parts) * 0.2)
+
+    def trim_file(self, body, level, threshold):
+        head, rest = "", body
+        m = re.match(r"---\r?\n.*?\n---[ \t]*(\r?\n|$)", body, re.S)
+        if m:
+            head, rest = m.group(0), body[m.end():]
+            head = "".join('description: ""' + l[len(l.rstrip("\r\n")):]
+                           if l.startswith("description:") and self.score(l)[0] else l
+                           for l in head.splitlines(keepends=True))
+        rest = self.trim(rest, level, threshold)
+        return head + rest if rest.strip() else None
+
+    def plan(self, e, level="entry", threshold=3, at=None):
+        """(new line, new file content); None means removed."""
+        body = read(e["file"]) if e["file"] else None
+        if at is not None:
+            lines = (body or "").splitlines(keepends=True)
+            m = re.match(r"---\r?\n.*?\n---[ \t]*(\r?\n|$)", body or "", re.S)
+            first = len(m.group(0).splitlines()) + 1 if m else 1
+            if not first <= at <= len(lines):
+                raise LobotomyError("e_at", first, len(lines))
+            if at == first:
+                return None, None
+            return e["text"], "".join(lines[:at - 1])
+        if level in ("project", "entry"):
+            return None, None
+        if level == "word" and self.about_security(e, body, threshold):
+            return None, None
+        text = self.trim(e["text"], level, threshold)
+        new = self.trim_file(body, level, threshold) if e["file"] else None
+        # still risky (title, file header) or nothing left: remove the whole entry
+        if (e["line"] is not None and not text.strip()) or (e["file"] and new is None) \
+                or self.score(text)[0] >= threshold or self.score(new or "")[0] >= threshold * FILE_FACTOR:
+            return None, None
+        return text, new
+
+    def preview(self, e, level, threshold=3, at=None):
+        text, body = self.plan(e, level, threshold, at)
+        old = e["text"] + (read(e["file"]) if e["file"] else "")
+        diff = difflib.unified_diff(clean(old).splitlines(), clean((text or "") + (body or "")).splitlines(),
+                                    lineterm="", n=1)
+        return {"whole": text is None and body is None, "diff": [d for d in list(diff)[2:] if not d.startswith("@@")]}
 
     def memory_dirs(self):
         found = sorted((self.claude / "projects").glob("*/memory"))
@@ -244,7 +353,7 @@ class Lobotomy:
             os.chmod(p, 0o700)
         return d
 
-    def select(self, ids, force=False):
+    def select(self, ids, force=False, level="entry"):
         by_id = {e["id"]: e for e in self.scan()}
         missing = [i for i in ids if i not in by_id]
         if missing:
@@ -253,6 +362,10 @@ class Lobotomy:
         guarded = [e["title"] for e in picked if e["protected"]]
         if guarded and not force:
             raise LobotomyError("e_protected", ", ".join(guarded))
+        if level == "project":
+            folders = {Path(e["source"]).parent for e in picked if e["kind"] == "memory"}
+            picked += [e for e in by_id.values() if e["kind"] == "memory" and not e["protected"]
+                       and Path(e["source"]).parent in folders and e not in picked]
         return picked
 
     def project_memory(self, folder):
@@ -264,11 +377,22 @@ class Lobotomy:
             raise LobotomyError("e_long")
         return self.claude / "projects" / slug / "memory"
 
-    def cut(self, ids, to=None, force=False):
+    def cut(self, ids, to=None, force=False, level="entry", threshold=3, at=None):
         """Quarantine, or move to the memory of project `to`, which becomes a security zone."""
-        picked = self.select(ids, force)
+        if level not in LEVELS or (at is not None and (level != "from" or len(set(ids)) != 1)) \
+                or (to and level not in ("project", "entry")):
+            raise LobotomyError("e_level")
+        picked = self.select(ids, force, level)
         if not picked:
             raise LobotomyError("e_empty")
+        plans = {}
+        for e in picked:
+            plans[e["id"]] = self.plan(e, level, threshold, at)
+            if plans[e["id"]] == (e["text"], read(e["file"]) if e["file"] else None):
+                del plans[e["id"]]
+        picked = [e for e in picked if e["id"] in plans]
+        if not picked:
+            raise LobotomyError("e_nothing")
         dest = self.project_memory(to) if to else None
         if dest:
             for e in picked:
@@ -286,6 +410,9 @@ class Lobotomy:
         items = []
         for n, e in enumerate(picked):
             item = {k: e[k] for k in ("id", "title", "kind", "source", "line", "text", "file")}
+            item["new_text"], new_file = plans[e["id"]]
+            if new_file is not None:
+                item["new_sha"] = hashlib.sha256(new_file.encode("utf-8", "surrogateescape")).hexdigest()
             if e["file"]:
                 item["saved"] = f"{n:03d}-{Path(e['file']).name}"
                 shutil.copy2(e["file"], op / item["saved"])
@@ -297,7 +424,7 @@ class Lobotomy:
                 elif e["file"]:
                     item["moved_line"] = f"- [{e['title']}]({Path(e['file']).name})\n"
             items.append(item)
-        manifest = {"id": op.name, "date": time.strftime("%Y-%m-%d %H:%M:%S"), "restored": False,
+        manifest = {"id": op.name, "date": time.strftime("%Y-%m-%d %H:%M:%S"), "restored": False, "level": level,
                     "dest": str(dest) if dest else None, "items": items}
         # full backup and manifest first, so a crash after this point can be undone
         for i, src in enumerate(sorted({e["source"] for e in picked if e["line"] is not None})):
@@ -325,11 +452,13 @@ class Lobotomy:
                 size = len(e["text"].splitlines())
                 if "".join(lines[e["line"]:e["line"] + size]) != e["text"]:
                     raise LobotomyError("e_changed", src, op.name)
-                del lines[e["line"]:e["line"] + size]
+                lines[e["line"]:e["line"] + size] = (plans[e["id"]][0] or "").splitlines(keepends=True)
             write_atomic(src, "".join(lines))
         for e in picked:
-            if e["file"]:
+            if e["file"] and plans[e["id"]][1] is None:
                 Path(e["file"]).unlink()
+            elif e["file"]:
+                write_atomic(e["file"], plans[e["id"]][1])
         return manifest
 
     def save_manifest(self, op, manifest):
@@ -351,7 +480,8 @@ class Lobotomy:
             raise LobotomyError("e_done")
         for i in man["items"]:
             saved = op / i["saved"] if i.get("saved") else None
-            if saved and Path(i["file"]).exists() and Path(i["file"]).read_bytes() != saved.read_bytes():
+            now = Path(i["file"]).read_bytes() if saved and Path(i["file"]).exists() else None
+            if now is not None and now != saved.read_bytes() and hashlib.sha256(now).hexdigest() != i.get("new_sha"):
                 raise LobotomyError("e_exists", i["file"])
         for i in man["items"]:
             if i.get("saved"):
@@ -369,6 +499,12 @@ class Lobotomy:
             for i in sorted(entries, key=lambda x: x["line"]):
                 block = i["text"].splitlines(keepends=True)
                 if any(lines[k:k + len(block)] == block for k in range(len(lines))):
+                    continue
+                trimmed = (i.get("new_text") or "").splitlines(keepends=True)
+                spots = [k for k in range(len(lines)) if trimmed and lines[k:k + len(trimmed)] == trimmed]
+                if spots:
+                    k = min(spots, key=lambda x: abs(x - i["line"]))
+                    lines[k:k + len(trimmed)] = block
                     continue
                 at = min(i["line"], len(lines))
                 if at and not lines[at - 1].endswith("\n"):
@@ -457,16 +593,19 @@ def make_handler(lob, token, port, lang="en"):
             if self.path != "/api/state":
                 return self.fail(404, "e_request")
             self.run(lambda _: {"entries": [public(e) for e in lob.scan()], "mcp": lob.scan_mcp(),
-                                "history": [{"id": o["id"], "date": o["date"], "dest": o["dest"],
+                                "history": [{"id": o["id"], "date": o["date"], "dest": o["dest"], "level": o.get("level", "entry"),
                                              "restored": o["restored"],
                                              "titles": [i["title"] for i in o["items"]]} for o in lob.history()],
-                                "profiles": PROFILES, "fileFactor": FILE_FACTOR,
+                                "profiles": PROFILES, "levels": LEVELS, "fileFactor": FILE_FACTOR,
                                 "locales": LOCALES, "lang": lang})
 
         def do_POST(self):
             if not self.guarded():
                 return
-            actions = {"/api/cut": lambda b: {"id": lob.cut(b["ids"], b.get("to") or None)["id"]},
+            actions = {"/api/cut": lambda b: {"id": lob.cut(b["ids"], b.get("to") or None, level=b.get("level", "entry"),
+                                                             threshold=int(b.get("threshold", 3)), at=b.get("at"))["id"]},
+                       "/api/preview": lambda b: lob.preview(lob.select([b["id"]], True)[0], b["level"],
+                                                             int(b.get("threshold", 3)), b.get("at")),
                        "/api/restore": lambda b: {"id": lob.restore(b["id"])["id"]},
                        "/api/allow": lambda b: lob.allow(b["id"], bool(b["on"])) or {}}
             if self.path not in actions:
@@ -517,6 +656,14 @@ def show_entries(entries, lang):
         print(f"{e['id']}  {e['line_score']:>3} / {e['file_score']:<3} {e['title'][:60]}{tag}\n{'':12}{labels}")
 
 
+def show_preview(lob, entries, lang, level, threshold, at=None):
+    for e in entries:
+        p = lob.preview(e, level, threshold, at)
+        print(f"\n{e['id']}  {e['title'][:60]}" + (f"  [{tr(lang, 'whole')}]" if p["whole"] else ""))
+        if not p["whole"]:
+            print("\n".join("    " + d for d in p["diff"]))
+
+
 def run_clean(args):
     exe = shutil.which("claude")
     if not exe:
@@ -525,12 +672,61 @@ def run_clean(args):
     return subprocess.call([exe, "--strict-mcp-config", *args], env=env)
 
 
+def xray(lob, lang):
+    """Shareable summary: counts only, never a title, a path or a server name."""
+    entries = lob.scan()
+    everyday = [e for e in entries if e["protected"] != "zone"]
+    flagged = [e for e in everyday if e["flagged"]]
+    counts = {}
+    for e in flagged:
+        for c in {h["category"] for h in e["hits"]}:
+            counts[c] = counts.get(c, 0) + 1
+    share = round(100 * len(flagged) / len(everyday)) if everyday else 0
+    print(f"\n  Lob0toMY\n\n  {tr(lang, 'x_head', len(flagged), len(everyday), share)}\n")
+    for c, n in sorted(counts.items(), key=lambda x: -x[1]):
+        print(f"  {clean(c)[:14]:<14} {'█' * max(1, round(24 * n / len(flagged))):<24} {n}")
+    print(f"\n  {tr(lang, 'x_mcp', len(lob.scan_mcp()))}\n  {tr(lang, 'x_safe')}\n")
+    if flagged:
+        print("  lob0tomy test\n  lob0tomy auto --to ~/pentest --dry-run\n")
+
+
+def ask(exe, model, isolated):
+    cmd = [exe, "-p", QUESTION, "--model", model, "--output-format", "json"]
+    env = dict(os.environ)
+    if isolated:
+        cmd.insert(1, "--strict-mcp-config")
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    try:
+        out = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
+        data = json.loads(out.stdout)
+        if data.get("stop_reason") == "refusal":
+            return "flagged"
+        return "error" if data.get("is_error") else "ok"
+    except (subprocess.TimeoutExpired, ValueError, AttributeError):
+        return "error"
+
+
+def compare(model, lang):
+    """One fixed harmless question, asked once with and once without the loaded context."""
+    exe = shutil.which("claude")
+    if not exe:
+        raise LobotomyError("e_claude")
+    print(f"{model}: {QUESTION}\n{tr(lang, 't_cost')}\n", flush=True)
+    with ThreadPoolExecutor(2) as pool:
+        usual, isolated = pool.map(lambda x: ask(exe, model, x), (False, True))
+    marks = {"ok": "✓", "flagged": "✗", "error": "?"}
+    for key, res in (("t_with", usual), ("t_without", isolated)):
+        print(f"  {marks[res]} {tr(lang, key)}: {tr(lang, 't_' + res)}")
+    verdict = {("flagged", "ok"): "t_cause", ("ok", "ok"): "t_fine", ("flagged", "flagged"): "t_other"}
+    print("\n" + tr(lang, verdict.get((usual, isolated), "t_unclear")))
+
+
 def build_parser(lang):
     ap = argparse.ArgumentParser(prog="lob0tomy", description=tr(lang, "about"))
     ap.add_argument("--lang", choices=LOCALES)
     ap.add_argument("--home", metavar="DIR")
     ap.add_argument("--project", action="append", default=[], metavar="DIR")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub = ap.add_subparsers(dest="cmd")
 
     def add(name, *args):
         p = sub.add_parser(name, help=tr(lang, "h_" + name), description=tr(lang, "h_" + name))
@@ -540,13 +736,17 @@ def build_parser(lang):
 
     level = [("--profile", {"choices": PROFILES, "default": "strict"}), ("--threshold", {"type": int})]
     flag = {"action": "store_true"}
+    grain = ("--level", {"choices": LEVELS, "default": "entry",
+                         "help": "; ".join(f"{x}: {tr(lang, 'l_' + x)}" for x in LEVELS)})
     ids, one, force = ("ids", {"nargs": "+", "metavar": "ID"}), ("id", {"metavar": "ID"}), ("--force", flag)
+    add("xray")
+    add("test", ("--model", {"default": "fable"}))
     add("run", ("args", {"nargs": argparse.REMAINDER}))
     add("scan", *level, ("--all", flag), ("--json", flag))
-    add("auto", *level, ("--to", {"metavar": "DIR"}), ("--dry-run", flag), ("--include-instructions", flag))
+    add("auto", *level, grain, ("--to", {"metavar": "DIR"}), ("--dry-run", flag), ("--include-instructions", flag))
     add("show", one)
-    add("cut", ids, force)
-    add("move", ids, ("--to", {"metavar": "DIR", "required": True}), force)
+    add("cut", ids, *level, grain, ("--at", {"type": int, "metavar": "LINE", "help": tr(lang, "at")}), ("--dry-run", flag), force)
+    add("move", ids, ("--level", {"choices": LEVELS[:2], "default": "entry"}), ("--to", {"metavar": "DIR", "required": True}), force)
     add("allow", one)
     add("unallow", one)
     add("zone", ("dir", {"metavar": "DIR"}), ("--remove", flag))
@@ -577,11 +777,19 @@ def main(argv=None):
 def dispatch(a, lang):
     if a.cmd == "run":
         return run_clean(a.args[1:] if a.args[:1] == ["--"] else a.args)
+    if a.cmd == "test":
+        compare(a.model, lang)
+        return 0
     lob = Lobotomy(a.home, a.project)
-    if a.cmd in ("scan", "auto"):
+    if a.cmd in (None, "xray"):
+        xray(lob, lang)
+        return 0
+    limit = 3
+    if a.cmd in ("scan", "auto", "cut"):
         limit = a.threshold if a.threshold is not None else PROFILES[a.profile]
         if limit < 1:
             raise LobotomyError("e_threshold")
+    if a.cmd in ("scan", "auto"):
         entries = lob.scan(limit)
         flagged = [e for e in entries if e["flagged"]]
     if a.cmd == "scan":
@@ -599,20 +807,34 @@ def dispatch(a, lang):
         dest = str(lob.project_memory(a.to)) if a.to else None
         todo = [e for e in flagged if not e["protected"] and (e["kind"] == "memory" or instructions)
                 and str(Path(e["source"]).parent) != dest]
+        if a.to and a.level not in LEVELS[:2]:
+            raise LobotomyError("e_level")
+        if a.level == "project" and todo:
+            todo = lob.select([e["id"] for e in todo], level="project")
         show_entries(todo, lang)
+        if a.dry_run and a.level not in LEVELS[:2]:
+            show_preview(lob, todo, lang, a.level, limit)
         if a.dry_run or not todo:
             print("\n" + tr(lang, "dry", len(todo)))
         else:
-            op = lob.cut([e["id"] for e in todo], a.to)
-            print("\n" + tr(lang, "done", len(todo), op["id"]))
+            op = lob.cut([e["id"] for e in todo], a.to, level=a.level, threshold=limit)
+            print("\n" + tr(lang, "done", len(op["items"]), op["id"]))
     elif a.cmd == "show":
         e = next((x for x in lob.scan() if x["id"] == a.id), None)
         if not e:
             raise LobotomyError("e_missing", a.id)
         show_entries([e], lang)
-        print(f"\n{e['source']}\n{clean(e['text'])}\n{public(e)['body']}")
+        print(f"\n{e['source']}\n{clean(e['text'])}\n" + "\n".join(
+            f"{n:>4}  {x}" for n, x in enumerate(public(e)["body"].splitlines(), 1)))
     elif a.cmd in ("cut", "move"):
-        op = lob.cut(a.ids, getattr(a, "to", None), a.force)
+        at = getattr(a, "at", None)
+        grain = "from" if at is not None else a.level
+        if a.cmd == "cut" and a.dry_run:
+            todo = lob.select(a.ids, a.force, grain)
+            show_preview(lob, todo, lang, grain, limit, at)
+            print("\n" + tr(lang, "dry", len(todo)))
+            return 0
+        op = lob.cut(a.ids, getattr(a, "to", None), a.force, grain, limit, at)
         print(tr(lang, "done", len(op["items"]), op["id"]))
     elif a.cmd in ("allow", "unallow"):
         lob.allow(a.id, a.cmd == "allow")
