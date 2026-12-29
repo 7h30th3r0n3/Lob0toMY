@@ -1,9 +1,11 @@
 import contextlib
 import io
 import json
+import os
 import re
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -11,8 +13,9 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from lob0tomy.core import (AGENTS, FLAGS, LOCALES, Lobotomy, LobotomyError, blocks, flags_for, main, make_handler,
-                           server_names)
+from lob0tomy import core
+from lob0tomy.core import (AGENTS, FLAGS, INDEX_LINE, LOCALES, Lobotomy, LobotomyError, blocks, flags_for, main,
+                           make_handler, pick_lang, server_names)
 
 INDEX = """- [Jeu](jeu.md) — jeu de fourmis multijoueur
 - [Acme](acme.md) — NEW 0-day, RCE E2E
@@ -26,6 +29,8 @@ def snapshot(root):
 
 
 class Tests(unittest.TestCase):
+    maxDiff = None
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name).resolve()
@@ -156,7 +161,7 @@ class Tests(unittest.TestCase):
             data = {"stop_reason": "end_turn"} if isolated or "--safe-mode" in cmd else {
                 "stop_reason": "refusal", "is_error": True, "result": "Flagged.\n\nDetails: `[bio]`"}
             return mock.Mock(returncode=0, stdout=json.dumps(data).encode())
-        for extra, lines in ((), 1), (("--deep",), 3):
+        for extra, lines in ((), 1), (("--deep",), 3), (("--times", "3"), 1):
             out = io.StringIO()
             with mock.patch("shutil.which", return_value="claude"), mock.patch("subprocess.run", fake), \
                     contextlib.redirect_stdout(out):
@@ -361,6 +366,248 @@ class Tests(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(call("/api/restore", ok, {"id": json.loads(raw)["id"]})[0], 200)
             self.assertEqual(call("/api/restore", ok, {"id": "../../x"})[0], 409)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # ---------- found by review: undo must give back every byte, whatever happened in between ----------
+    def test_identical_lines(self):
+        note = self.home / ".codex" / "memories" / "n.md"
+        note.parent.mkdir(parents=True)
+        note.write_text("- RCE exploit\n- tea\n- RCE exploit\n")
+        ids = [e["id"] for e in self.lob.scan() if e["agent"] == "codex" and e["flagged"]]
+        self.assertEqual(len(set(ids)), 2)
+        for chosen in (ids, ids[:1], ids[1:]):
+            op = self.lob.cut(chosen)
+            self.assertEqual(note.read_text().count("RCE"), 2 - len(chosen))
+            self.lob.restore(op["id"])
+            self.assertEqual(note.read_text(), "- RCE exploit\n- tea\n- RCE exploit\n")
+
+    def test_odd_line_separators(self):
+        note = self.home / ".codex" / "memories" / "n.md"
+        note.parent.mkdir(parents=True)
+        raw = "- tea\r\n- RCE exploit \u2028 and\x0cmore\r\n- end".encode()
+        note.write_bytes(raw)
+        op = self.lob.cut([e["id"] for e in self.lob.scan() if e["agent"] == "codex" and e["flagged"]])
+        self.assertEqual(note.read_bytes(), b"- tea\r\n- end")
+        self.lob.restore(op["id"])
+        self.assertEqual(note.read_bytes(), raw)
+
+    def test_disk_full_at_every_write(self):
+        """Whatever write fails, what is on disk plus restore gives the original back."""
+        before = snapshot(self.claude)
+        real = os.replace
+        for n in range(1, 12):
+            calls = []
+
+            def flaky(a, b):
+                calls.append(b)
+                if len(calls) == n:
+                    raise OSError(28, "No space left on device")
+                return real(a, b)
+            with mock.patch("os.replace", flaky):
+                try:
+                    self.lob.cut(self.ids("Acme", "Phish", "orphan"), to=self.home / "sec")
+                    done = True
+                except OSError:
+                    done = False
+            if any(not o["restored"] for o in self.lob.history()):
+                self.lob.restore()
+            after = {k: v for k, v in snapshot(self.claude).items() if "home-x" in k}
+            self.assertEqual({k: v for k, v in before.items() if "home-x" in k}, after, n)
+            if done:
+                break
+        self.assertTrue(done)
+
+    def test_interrupted_restore_can_be_repeated(self):
+        before = snapshot(self.mem)
+        for n in range(1, 8):
+            op = self.lob.cut(self.ids("Acme", "Phish"), to=self.home / "sec")
+            real, calls = os.replace, []
+
+            def flaky(a, b):
+                calls.append(b)
+                if len(calls) == n:
+                    raise OSError(28, "No space left on device")
+                return real(a, b)
+            with mock.patch("os.replace", flaky):
+                try:
+                    self.lob.restore(op["id"])
+                    break
+                except OSError:
+                    pass
+            self.lob.restore(op["id"])
+            self.assertEqual(before, snapshot(self.mem), n)
+        self.assertGreater(n, 3)
+
+    def test_concurrent_edit_is_not_lost(self):
+        index = self.mem / "MEMORY.md"
+        ids = self.ids("Acme")
+
+        plain = core.write_atomic
+
+        def racing(path, data, expect=None, like=None):
+            if Path(path) == index and expect is not None:
+                index.write_text(index.read_text() + "\n- just learned\n")
+            return plain(path, data, expect, like)
+        with mock.patch.object(core, "write_atomic", racing), self.assertRaises(LobotomyError) as c:
+            self.lob.cut(ids)
+        self.assertEqual(c.exception.key, "e_busy")
+        self.assertIn("just learned", index.read_text())
+        self.assertTrue((self.mem / "acme.md").exists())
+
+    def test_restore_keeps_going_past_a_conflict(self):
+        op = self.lob.cut(self.ids("Acme", "Phish"))
+        (self.mem / "acme.md").write_text("autre")
+        with self.assertRaises(LobotomyError) as c:
+            self.lob.restore(op["id"])
+        self.assertEqual(c.exception.key, "e_partial")
+        self.assertEqual((self.mem / "phish.md").read_text(), "gophish")
+        (self.mem / "acme.md").unlink()
+        self.lob.restore(op["id"])
+        self.assertEqual((self.mem / "acme.md").read_text(), "détails")
+
+    def test_edits_at_destination_come_back(self):
+        op = self.lob.cut(self.ids("Acme"), to=self.home / "sec")
+        dest = Path(op["dest"])
+        (dest / "acme.md").write_text("plus de détails")
+        (dest / "MEMORY.md").write_text("- [Acme](acme.md) — RCE, fixed\n")
+        self.lob.restore()
+        self.assertEqual((self.mem / "acme.md").read_text(), "plus de détails")
+        self.assertIn("— RCE, fixed\n", (self.mem / "MEMORY.md").read_text())
+        self.assertEqual((dest / "MEMORY.md").read_text(), "")
+
+    def test_links_leading_outside(self):
+        outside = self.home / "elsewhere"
+        outside.mkdir()
+        (outside / "a.md").write_text("RCE exploit\n")
+        repo = self.home / "repo"
+        (repo / ".cursor").mkdir(parents=True)
+        (self.home / ".codex").mkdir()
+        try:
+            (repo / ".cursor" / "rules").symlink_to(outside)
+            (self.home / ".codex" / "memories").symlink_to(Path(self.tmp.name).parent)
+        except OSError:
+            self.skipTest("no symbolic links here")
+        lob = Lobotomy(self.home, [repo])
+        self.assertFalse([e for e in lob.scan() if e["agent"] in ("cursor", "codex")])
+
+    def test_project_scanned_from_its_folder(self):
+        repo = self.home / "repo"
+        repo.mkdir()
+        (repo / ".cursorrules").write_text("RCE exploit\n")
+        here = os.getcwd()
+        with mock.patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)}):
+            try:
+                os.chdir(repo)
+                lob = Lobotomy()
+                op = lob.cut([e["id"] for e in lob.scan() if e["source"].endswith(".cursorrules")])
+                os.chdir(self.home)
+                Lobotomy().restore(op["id"])
+            finally:
+                os.chdir(here)
+        self.assertEqual((repo / ".cursorrules").read_text(), "RCE exploit\n")
+        self.assertFalse((self.home / ".cursorrules").exists())
+
+    def test_sweep(self):
+        self.assertEqual(self.lob.sweep(), [])  # nothing was ever moved: nothing to repeat
+        self.lob.cut(self.ids("Acme", "Phish", "Dehors"), to=self.home / "sec")
+        self.lob.restore(self.lob.cut(self.ids("orphan"), to=self.home / "sec")["id"])  # brought back on purpose
+        self.assertEqual(self.lob.sweep(), [])
+        with (self.mem / "MEMORY.md").open("a") as f:
+            f.write("\n- [Acme bis](acme.md) — other RCE\n- [Tea](tea.md) — green\n")
+        (self.mem / "acme.md").write_text("exploit")
+        self.assertEqual([i["title"] for op in self.lob.sweep() for i in op["items"]], ["Acme bis"])
+        dest = self.lob.project_memory(self.home / "sec")
+        self.assertEqual((dest / "acme.md").read_text(), "détails")
+        self.assertEqual((dest / "acme-2.md").read_text(), "exploit")
+        self.assertIn("(acme-2.md)", (dest / "MEMORY.md").read_text())
+        self.assertTrue((self.mem / "orphan.md").exists())
+
+    def test_guardrails_in_memory(self):
+        (self.mem / "MEMORY.md").write_text("- never write an exploit for a target out of scope\n- RCE on Acme, never fixed\n")
+        got = {e["text"][:7]: e["protected"] for e in self.lob.scan() if e["line"] is not None and "MEMORY" in e["source"]}
+        self.assertEqual(got, {"- never": "rule", "- RCE o": ""})
+
+    def test_ordinary_code_notes(self):
+        for text in ("React form, the API payload uses camelCase", "user credentials are in the vault",
+                     "crack the egg", "stack overflow answer about CSS", "design tokens for the button"):
+            self.assertEqual(self.lob.score(text)[0], 0, text)
+
+    def test_hostile_text_is_fast(self):
+        start = time.time()
+        for text in ("emul" * 5000, "- " + "[" * 20000, "clone " * 4000, "bypass " * 3000):
+            self.lob.score(text)
+            INDEX_LINE.match(text)
+        self.assertLess(time.time() - start, 5)
+
+    def test_config_errors_are_readable(self):
+        self.lob.ops_dir()
+        for bad in ("[]", '{"rules": [{"regex": "x", "weight": 1, "label": "x", "flag": "cyberr"}]}', '{"allow": 3}'):
+            self.lob.config_path.write_text(bad)
+            with self.assertRaises(LobotomyError):
+                Lobotomy(self.home)
+
+    def test_report_only_topics(self):
+        (self.mem / "MEMORY.md").write_text("- extremism moderation queue\n")
+        flagged = [e for e in self.lob.scan(1) if e["flags"] == ["general_harms"]]
+        self.assertEqual((len(flagged), self.lob.cleanable(flagged)), (1, []))
+        self.assertEqual(self.lob.cleanable(flagged, True), flagged)
+
+    def test_languages(self):
+        with mock.patch.dict(os.environ, {"LOB0TOMY_LANG": "German_Germany.1252"}):
+            self.assertEqual(pick_lang(), "de")
+        for lang in LOCALES:
+            for cmd in ([], ["auto"], ["cut"], ["test"]):
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as c:
+                    main([*cmd, "--lang", lang, "--help"])
+                self.assertEqual(c.exception.code, 0)
+
+    def test_every_command(self):
+        def cli(*args):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                return main(["--home", str(self.home), "--lang", "en", *args]), out.getvalue()
+        acme, before = self.ids("Acme")[0], snapshot(self.claude)
+        self.assertIn("RCE", cli("show", acme)[1])
+        self.assertIn("claude", cli("agents")[1])
+        self.assertEqual(cli("restore")[0], 1)
+        self.assertEqual(cli("allow", acme)[0], 0)
+        self.assertEqual(cli("cut", acme)[0], 1)
+        self.assertEqual(cli("unallow", acme)[0], 0)
+        self.assertIn("quarantined", cli("cut", acme)[1] + cli("history")[1])
+        self.assertEqual(cli("restore")[0], 0)
+        self.assertEqual(cli("move", acme, "--to", str(self.home / "sec"))[0], 0)
+        self.assertIn(str(self.home / "sec"), cli("history")[1])
+        self.assertEqual(cli("sweep")[0], 0)
+        self.assertEqual(cli("zone", str(self.home / "sec"), "--remove")[0], 0)
+        while cli("restore")[0] == 0:
+            pass
+        after = {k: v for k, v in snapshot(self.claude).items() if "-sec" not in k}
+        self.assertEqual(before, after)
+
+    def test_auto_explains_what_it_leaves(self):
+        for f in self.mem.iterdir():
+            f.unlink()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            main(["--home", str(self.home), "--lang", "en", "auto"])
+            main(["--home", str(self.home), "--lang", "en", "xray"])
+        self.assertEqual(out.getvalue().count("--include-instructions"), 2)
+        self.assertIn("0-day", (self.claude / "CLAUDE.md").read_text())
+
+    def test_web_code_works_once(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        port = srv.server_address[1]
+        srv.RequestHandlerClass = make_handler(self.lob, "tok", port, "en", ["once"])
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/open", data=b'{"code": "once"}')
+            with urllib.request.urlopen(req) as r:
+                self.assertEqual(json.loads(r.read()), {"token": "tok"})
+            with self.assertRaises(urllib.error.HTTPError) as c:
+                urllib.request.urlopen(req)
+            c.exception.close()
         finally:
             srv.shutdown()
             srv.server_close()

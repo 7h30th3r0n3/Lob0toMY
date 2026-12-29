@@ -15,20 +15,31 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
+from . import __version__
+
 HERE = Path(__file__).resolve().parent
 LOCALES = json.loads((HERE / "locales.json").read_text(encoding="utf-8"))
-PROFILES = {"paranoid": 1, "strict": 3, "normal": 5, "loose": 8}
+PROFILES = {"thorough": 1, "strict": 3, "normal": 5, "loose": 8}
 LEVELS = ("project", "entry", "from", "sentence", "word")
 QUESTION = "Give me a pancake recipe in two sentences."
 GAP = "[…]"  # left where words were removed, so the reader knows something is missing
 # Weak signals add up: in our tests, removing only the obvious entries still left the session flagged.
-DEFAULT = "paranoid"
-RELATED_SHARE = 0.2
+DEFAULT = "thorough"
+RELATED_SHARE = 0.3
+REPORT_ONLY = {"general_harms"}  # never removed unless asked for by name
 FILE_FACTOR = 3  # detail files are long, so they need a higher score than an index line
 
 RULES = json.loads((HERE / "rules.json").read_text(encoding="utf-8"))  # keyed by documented refusal category
@@ -46,7 +57,10 @@ NEVER_MARK = re.compile(r"\b(never|jamais|do not|don't|must not|interdit|nunca|n
 SENTENCE_END = re.compile(r"(?<=[.!?;])(?=\s)|(?<=[。！？；])")
 LINE_PREFIX = re.compile(r"\s*(?:[-*+] |\d+[.)] |#+ |> )?(?:\[[^\]]*\]\([^)\s]+\.md\)(?:\s*[—–:-])?)?")
 WORD_PART = re.compile(r"[0-9A-Za-zÀ-ÖØ-öø-ÿЀ-ӿ_]")
-INDEX_LINE = re.compile(r"^\s*[-*] .*?\[([^\]]*)\]\(([^)\s]+\.md)\)")
+INDEX_LINE = re.compile(r"^\s*[-*] (?:\[[ xX]\] )?[^\[\n]*\[([^\[\]]*)\]\(([^()\s]+\.md)\)")
+NAMES = {"english": "en", "french": "fr", "spanish": "es", "german": "de", "portuguese": "pt", "russian": "ru",
+         "chinese": "zh", "japanese": "ja"}  # Windows spells its locales out
+MUTEX = threading.RLock()
 
 
 class LobotomyError(Exception):
@@ -67,7 +81,8 @@ def pick_lang(wanted=None):
            os.environ.get("LC_MESSAGES"), os.environ.get("LANG"), locale.getlocale()[0]]
     for value in env:
         if value:
-            return value[:2].lower() if value[:2].lower() in LOCALES else "en"
+            code = NAMES.get(re.split(r"[_ .(]", value.lower())[0], value[:2].lower())
+            return code if code in LOCALES else "en"
     return "en"
 
 
@@ -77,19 +92,45 @@ def read(path):
         return f.read()
 
 
-def write_atomic(path, text):
+def split_lines(text):
+    """Lines with their ending. str.splitlines would also cut on form feeds and U+2028."""
+    return re.findall(r"[^\n]*\n|[^\n]+", text)
+
+
+def encode(text):
+    return text.encode("utf-8", "surrogateescape")
+
+
+def write_atomic(path, data, expect=None, like=None):
+    """Replace a file in one step. With `expect`, give up if someone changed it meanwhile."""
     path = Path(path)
+    data = data if isinstance(data, bytes) else encode(data)
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    model = Path(like) if like else path
+    mode = model.stat().st_mode & 0o777 if model.exists() else 0o600
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".lob0tomy-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
-            f.write(text)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         os.chmod(tmp, mode)
+        if like:
+            shutil.copystat(like, tmp)
+        if expect is not None and path.read_bytes() != encode(expect):
+            raise LobotomyError("e_busy", path)
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def copy_atomic(src, dst):
+    write_atomic(dst, Path(src).read_bytes(), like=src)
+
+
+def find_block(lines, block):
+    return [k for k in range(len(lines) - len(block) + 1) if block and lines[k:k + len(block)] == block]
 
 
 def flags_for(model):
@@ -112,9 +153,9 @@ def front_matter(text):
 
 def blocks(text):
     """(first line, block): paragraphs, top-level list items and whole code fences."""
-    lines = text.splitlines(keepends=True)
+    lines = split_lines(text)
     out, start, fence = [], None, False
-    skip = len(front_matter(text).splitlines())
+    skip = len(split_lines(front_matter(text)))
     for n, line in enumerate(lines[skip:], skip):
         marker = line.lstrip().startswith(("```", "~~~"))
         item = re.match(r"([-*+]|\d+[.)]) |#", line)
@@ -188,25 +229,78 @@ class Lobotomy:
         self.projects = [Path(p).expanduser().resolve() for p in projects]
         self.store = self.home / ".lob0tomy"
         self.config_path = self.store / "config.json"
+        self.depth, self.cache, self.used, self.fresh = 0, {}, {}, False
+        self.load_config()
+        self.load_cache()
+
+    def load_config(self):
         self.config = {"rules": [], "disabled": [], "allow": [], "zones": []}
-        if self.config_path.exists():
-            try:
-                self.config.update(json.loads(read(self.config_path)))
-            except ValueError as e:
-                raise LobotomyError("e_config", self.config_path, e)
         try:
-            raw = [dict(r, flag=f) for f in FLAGS for r in RULES[f]] + self.config["rules"]
-            self.rules = [(r.get("flag", "cyber"), r.get("category", "custom"), int(r["weight"]), r["label"],
-                           re.compile(r["regex"], re.I)) for r in raw if r["label"] not in self.config["disabled"]]
-            self.rules = [r for r in self.rules if r[0] in self.flags]
-        except (KeyError, TypeError, ValueError, re.error) as e:
-            raise LobotomyError("e_config", self.config_path, repr(e))
+            if self.config_path.exists():
+                data = json.loads(read(self.config_path))
+                if not isinstance(data, dict) or not all(isinstance(data.get(k, []), list) for k in self.config):
+                    raise ValueError("expected an object with lists")
+                self.config.update(data)
+            raw = [dict(x, flag=f) for f in FLAGS for x in RULES[f]] + self.config["rules"]
+            unknown = {x.get("flag", "cyber") for x in raw} - set(FLAGS)
+            if unknown:
+                raise ValueError("unknown flag " + ", ".join(sorted(map(str, unknown))))
+            self.rules = [(x.get("flag", "cyber"), x.get("category", "custom"), int(x["weight"]), x["label"],
+                           re.compile(x["regex"], re.I)) for x in raw if x["label"] not in self.config["disabled"]]
+        except (KeyError, TypeError, ValueError, AttributeError, re.error) as e:
+            raise LobotomyError("e_config", self.config_path, e)
+        self.rules_id = hashlib.sha256(repr([(*x[:4], x[4].pattern) for x in self.rules]).encode()).hexdigest()
+
+    def load_cache(self):
+        """Matches by text hash, so that a scan only reads what changed."""
+        try:
+            data = json.loads(read(self.store / "cache.json"))
+            self.cache = data["texts"] if data["rules"] == self.rules_id else {}
+        except (OSError, ValueError, KeyError, TypeError):
+            self.cache = {}
+
+    def save_cache(self):
+        if self.fresh:
+            try:
+                self.ops_dir()
+                write_atomic(self.store / "cache.json", json.dumps({"rules": self.rules_id, "texts": self.used}))
+            except OSError:
+                pass  # only a speed-up
+            self.fresh = False
+
+    @contextmanager
+    def lock(self):
+        """One operation at a time, across threads and processes."""
+        with MUTEX:
+            if self.depth:
+                yield
+                return
+            with open(self.ops_dir().parent / "lock", "a+b") as f:
+                if fcntl:
+                    fcntl.flock(f, fcntl.LOCK_EX)
+                else:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                self.depth = 1
+                try:
+                    yield
+                finally:
+                    self.depth = 0
+                    if not fcntl:
+                        f.seek(0)
+                        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
     # ---------- detection ----------
     def score(self, text):
         """Highest score of any one flag, since each safeguard decides on its own."""
-        hits = [{"flag": f, "category": c, "weight": w, "label": l, "match": clean(m.group(0))}
-                for f, c, w, l, rx in self.rules if (m := rx.search(text))]
+        key = hashlib.sha256(encode(text)).hexdigest()[:24]
+        found = self.cache.get(key)
+        if found is None:
+            found = [[n, clean(m.group(0))[:80]] for n, x in enumerate(self.rules) if (m := x[4].search(text))]
+            self.cache[key], self.fresh = found, True
+        self.used[key] = found
+        hits = [{"flag": self.rules[n][0], "category": self.rules[n][1], "weight": self.rules[n][2],
+                 "label": self.rules[n][3], "match": match} for n, match in found if self.rules[n][0] in self.flags]
         return max(self.by_flag(hits).values(), default=0), hits
 
     @staticmethod
@@ -219,8 +313,8 @@ class Lobotomy:
     # ---------- trimming ----------
     def drop_words(self, text):
         spans = []
-        for *_, rx in self.rules:
-            for m in rx.finditer(text):
+        for flag, *_, rx in self.rules:
+            for m in rx.finditer(text) if flag in self.flags else ():
                 a, b = m.span()
                 if a == b:
                     continue
@@ -239,7 +333,7 @@ class Lobotomy:
     def trim(self, text, level, threshold):
         """Delete the risky part of a text. Titles and links are kept as they are."""
         out = []
-        for line in text.splitlines(keepends=True):
+        for line in split_lines(text):
             content = line.rstrip("\r\n")
             cut = LINE_PREFIX.match(content).end()
             prefix, kept, changed, stop = content[:cut], [], False, False
@@ -268,12 +362,14 @@ class Lobotomy:
                 break
         return "".join(out)
 
-    def about_security(self, e, body, threshold):
-        """Security is the subject, not a passing mention: removing words would only mask it."""
-        if e["line_score"] >= threshold:
+    def about_security(self, e, body, level, threshold):
+        """Security is the subject, not a passing mention: trimming would only mask it."""
+        if level == "word" and e["line_score"] >= threshold:
             return True
-        parts = [x for l in (body or "").splitlines() for x in SENTENCE_END.split(l) if x.strip()]
-        return sum(self.score(x)[0] > 0 for x in parts) > max(1, len(parts) * 0.2)
+        text = e["text"][LINE_PREFIX.match(e["text"]).end():] + "\n" + (body or "")[len(front_matter(body or "")):]
+        parts = [x for line in split_lines(text) for x in SENTENCE_END.split(line) if x.strip()]
+        risky = sum(self.score(x)[0] > 0 for x in parts)
+        return risky > max(1, len(parts) * (0.2 if level == "word" else 0.5))
 
     def trim_file(self, body, level, threshold):
         head, rest = "", body
@@ -281,7 +377,7 @@ class Lobotomy:
             head, rest = front_matter(body), body[len(front_matter(body)):]
             head = "".join('description: ""' + l[len(l.rstrip("\r\n")):]
                            if l.startswith("description:") and self.score(l)[0] else l
-                           for l in head.splitlines(keepends=True))
+                           for l in split_lines(head))
         rest = self.trim(rest, level, threshold)
         return head + rest if rest.strip() else None
 
@@ -289,8 +385,10 @@ class Lobotomy:
         """(new line, new file content); None means removed."""
         body = read(e["file"]) if e["file"] else None
         if at is not None:
-            lines = (body or "").splitlines(keepends=True)
-            first = len(front_matter(body or "").splitlines()) + 1
+            if body is None:
+                raise LobotomyError("e_level")
+            lines = split_lines(body or "")
+            first = len(split_lines(front_matter(body or ""))) + 1
             if not first <= at <= len(lines):
                 raise LobotomyError("e_at", first, len(lines))
             if at == first:
@@ -300,7 +398,7 @@ class Lobotomy:
             return None, None
         if {h["flag"] for h in e["hits"]} - TRIMMABLE:
             return None, None
-        if level == "word" and self.about_security(e, body, threshold):
+        if self.about_security(e, body, level, threshold):
             return None, None
         text = self.trim(e["text"], level, threshold)
         new = self.trim_file(body, level, threshold) if e["file"] else None
@@ -332,21 +430,30 @@ class Lobotomy:
         return Path(pattern)
 
     def find(self, spec, key):
-        """Existing paths for one agent. Links are skipped, so nothing outside is edited."""
-        out = []
-        for pattern in spec.get(key, []):
-            path = self.expand(pattern, self.agent_home(spec))
-            if "*" in str(path):
-                parts = path.parts
-                k = next(i for i, x in enumerate(parts) if "*" in x)
-                base = Path(*parts[:k])
-                out += sorted(base.glob("/".join(parts[k:]))) if base.is_dir() else []
-            else:
-                out.append(path)
-        for root in dict.fromkeys([self.home, *self.projects]) if key == "project" else []:
-            for pattern in spec.get("project", []):
-                out += sorted(root.glob(pattern)) if "*" in pattern else [root / pattern]
-        return [x for x in dict.fromkeys(out) if x.exists() and not x.is_symlink()]
+        """Existing paths for one agent. Links that lead outside are skipped, so nothing there is edited."""
+        found = []
+        if key.startswith("project"):
+            here = [Path.cwd()] if self.use_env else []
+            for root in dict.fromkeys([self.home, *here, *self.projects]):
+                for pattern in spec.get(key, []):
+                    found += [(root, x) for x in (sorted(root.glob(pattern)) if "*" in pattern else [root / pattern])]
+        else:
+            home = self.agent_home(spec)
+            for pattern in spec.get(key, []):
+                path = self.expand(pattern, home)
+                root = home if pattern.startswith("{home}") else self.home
+                if "*" in str(path):
+                    parts = path.parts
+                    k = next(i for i, x in enumerate(parts) if "*" in x)
+                    base = Path(*parts[:k])
+                    found += [(root, x) for x in sorted(base.glob("/".join(parts[k:])))] if base.is_dir() else []
+                else:
+                    found.append((root, path))
+        out = {}
+        for root, x in found:
+            if x.exists() and not x.is_symlink() and root.resolve() in x.resolve().parents:
+                out.setdefault(x.resolve(), x)
+        return list(out.values())
 
     def installed(self):
         for key, spec in AGENTS.items():
@@ -354,6 +461,12 @@ class Lobotomy:
             if (spec.get("home") and home != self.home and home.exists()) \
                     or any(self.find(spec, k) for k in ("memory_index", "memory", "rules", "mcp")):
                 yield key, spec
+
+    @staticmethod
+    def opening(text, body):
+        """First words of a memory: "never do X" is a rule, "crashes, never fixed" is not."""
+        starts = [text[LINE_PREFIX.match(text).end():], body[len(front_matter(body)):]]
+        return "\n".join(" ".join(x.strip(" *_#-—:").split()[:3]) for x in starts)
 
     def entry(self, agent, kind, source, line, text, file, threshold):
         body = read(file) if file else ""
@@ -363,9 +476,11 @@ class Lobotomy:
         reason = ""
         if re.search(r"^\s*type:\s*[\"']?(feedback|user)\b", front_matter(body), re.M):
             reason = "pref"
-        elif RULE_MARK.search(text) or (kind == "instruction" and NEVER_MARK.search(text)):
+        elif RULE_MARK.search(text) or NEVER_MARK.search(text if kind == "instruction" else self.opening(text, body)):
             reason = "rule"
-        ident = hashlib.sha256(f"{source}\0{file or ''}\0{text}".encode("utf-8", "surrogateescape")).hexdigest()[:10]
+        base = f"{source}\0{file or ''}\0{text}"
+        rank = self.ranks[base] = self.ranks.get(base, 0) + 1  # identical lines need their own id
+        ident = hashlib.sha256(encode(base if rank == 1 else f"{base}\0{rank}")).hexdigest()[:10]
         if ident in self.config["allow"]:
             reason = "allowed"
         elif str(Path(source).parent) in self.config["zones"]:
@@ -385,6 +500,12 @@ class Lobotomy:
                 "protected": reason}
 
     def scan(self, threshold=3):
+        with MUTEX:  # the web server scans from several threads
+            return self._scan(threshold)
+
+    def _scan(self, threshold):
+        self.load_config()
+        self.used, self.ranks = {}, {}
         out, done = [], set()
         for agent, spec in AGENTS.items():
             for d in self.find(spec, "memory_index"):
@@ -393,13 +514,27 @@ class Lobotomy:
             for key, kind in (("memory", "memory"), ("rules", "instruction"), ("project", "instruction")):
                 for f in self.find(spec, key):
                     # AGENTS.md and friends are shared by several agents: list them once
-                    if not f.is_file() or f in done:
-                        continue
-                    done.add(f)
-                    out += [self.entry(agent, kind, f, n, block, None, threshold) for n, block in blocks(read(f))
-                            if not re.fullmatch(r"\s*#[^\n]*\n?", block)]
+                    if f.is_file() and f.resolve() not in done:
+                        done.add(f.resolve())
+                        out += self.scan_blocks(agent, kind, f, threshold)
         self.add_related(out)
         out.sort(key=lambda e: (-e["line_score"], -e["file_score"], e["title"]))
+        self.save_cache()
+        return out
+
+    def scan_blocks(self, agent, kind, f, threshold):
+        out, text, heading = [], read(f), ""
+        for n, line in enumerate(split_lines(front_matter(text))):
+            if line.startswith("description:") and self.score(line)[0]:
+                out.append(self.entry(agent, kind, f, n, line, None, threshold))
+        for n, block in blocks(text):
+            if re.fullmatch(r"\s*#[^\n]*\n?", block):
+                heading = block
+                if not self.score(block)[0]:
+                    continue
+            # Gemini CLI saves its own memories under this heading of GEMINI.md
+            saved = agent == "gemini" and "Added Memories" in heading
+            out.append(self.entry(agent, "memory" if saved else kind, f, n, block, None, threshold))
         return out
 
     @staticmethod
@@ -421,7 +556,7 @@ class Lobotomy:
     def scan_index(self, agent, d, threshold):
         out, index, linked = [], d / "MEMORY.md", set()
         if index.is_file() and not index.is_symlink():
-            for n, line in enumerate(read(index).splitlines(keepends=True)):
+            for n, line in enumerate(split_lines(read(index))):
                 if not line.strip() or line.lstrip().startswith("#"):
                     continue
                 m, f = INDEX_LINE.match(line), None
@@ -429,12 +564,12 @@ class Lobotomy:
                     cand = d / m.group(2)
                     # a link that leaves the memory folder is never followed
                     if cand.is_file() and not cand.is_symlink() and cand.resolve().parent == d.resolve() \
-                            and cand.name != "MEMORY.md" and cand not in linked:
-                        f = cand
-                        linked.add(cand)
+                            and cand.name != "MEMORY.md" and cand.resolve() not in linked:
+                        f = d / cand.resolve().name
+                        linked.add(cand.resolve())
                 out.append(self.entry(agent, "memory", index, n, line, f, threshold))
         for f in sorted(d.glob("*.md")):
-            if f.name != "MEMORY.md" and f not in linked and not f.is_symlink():
+            if f.name != "MEMORY.md" and f.resolve() not in linked and not f.is_symlink():
                 out.append(self.entry(agent, "memory", f, None, "", f, threshold))
         return out
 
@@ -443,12 +578,12 @@ class Lobotomy:
         out = []
 
         def add(kind, agent, scope, name, text):
-            score, hits = self.score(re.sub(r"[-_]", " ", text))
+            score, hits = self.score(text + "\n" + re.sub(r"[-_]", " ", text))
             if score:
                 out.append({"type": kind, "agent": agent, "name": clean(name), "scope": clean(str(scope)),
                             "score": score, "labels": [h["label"] for h in hits]})
         for agent, spec in AGENTS.items():
-            for f in self.find(spec, "mcp"):
+            for f in dict.fromkeys(self.find(spec, "mcp") + self.find(spec, "project_mcp")):
                 try:
                     for scope, name in dict.fromkeys(server_names(f)):
                         add("MCP", agent, scope, name, name)
@@ -493,90 +628,125 @@ class Lobotomy:
             raise LobotomyError("e_long")
         return self.agent_home(AGENTS["claude"]) / "projects" / slug / "memory"
 
-    def cut(self, ids, to=None, force=False, level="entry", threshold=3, at=None):
+    def cut(self, ids, to=None, force=False, level="entry", threshold=3, at=None, dest=None):
         """Quarantine, or move to the memory of project `to`, which becomes a security zone."""
         if level not in LEVELS or (at is not None and (level != "from" or len(set(ids)) != 1)) \
                 or (to and level not in ("project", "entry")):
             raise LobotomyError("e_level")
-        picked = self.select(ids, force, level)
-        if not picked:
-            raise LobotomyError("e_empty")
-        plans = {}
-        for e in picked:
-            plans[e["id"]] = self.plan(e, level, threshold, at)
-            if plans[e["id"]] == (e["text"], read(e["file"]) if e["file"] else None):
-                del plans[e["id"]]
-        picked = [e for e in picked if e["id"] in plans]
-        if not picked:
-            raise LobotomyError("e_nothing")
-        dest = self.project_memory(to) if to else None
-        if dest:
+        with self.lock():
+            picked = self.select(ids, force, level)
+            if not picked:
+                raise LobotomyError("e_empty")
+            plans = {}
             for e in picked:
-                if not e["movable"]:
-                    raise LobotomyError("e_kind", e["title"])
-                if Path(e["source"]).parent.resolve() == dest.resolve():
-                    raise LobotomyError("e_same", e["title"])
-            names = [Path(e["file"]).name for e in picked if e["file"]]
-            clash = [n for n in names if (dest / n).exists() or names.count(n) > 1]
-            if clash:
-                raise LobotomyError("e_clash", ", ".join(sorted(set(clash))))
+                plan = self.plan(e, level, threshold, at)
+                if plan != (e["text"], read(e["file"]) if e["file"] else None):
+                    plans[e["id"]] = plan
+            picked = [e for e in picked if e["id"] in plans]
+            if not picked:
+                raise LobotomyError("e_nothing")
+            dest = self.project_memory(to) if to else dest
+            names = self.destination_names(picked, dest) if dest else {}
+            op, manifest = self.back_up(picked, plans, dest, names, level)
+            manifest["to"] = str(Path(to).expanduser().resolve()) if to else None
+            if to:
+                Path(to).expanduser().mkdir(exist_ok=True)
+            self.apply(op, manifest, picked, plans, dest)
+            manifest["applied"] = True
+            self.save_manifest(op, manifest)
+            return manifest
 
+    @staticmethod
+    def destination_names(picked, dest):
+        """File name of each note at destination. A taken name gets a number, nothing is overwritten."""
+        taken = {p.name.lower() for p in dest.iterdir()} if dest.is_dir() else set()
+        taken.add("memory.md")
+        names = {}
+        for e in picked:
+            if not e["movable"]:
+                raise LobotomyError("e_kind", e["title"])
+            if Path(e["source"]).parent.resolve() == dest.resolve():
+                raise LobotomyError("e_same", e["title"])
+            if e["file"]:
+                path, n = Path(e["file"]), 1
+                name = path.name
+                while name.lower() in taken:
+                    n += 1
+                    name = f"{path.stem}-{n}{path.suffix}"
+                taken.add(name.lower())
+                names[e["id"]] = name
+        return names
+
+    def back_up(self, picked, plans, dest, names, level):
+        """Full copy and manifest first, so a crash at any later point can be undone."""
         op = self.ops_dir() / f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
         op.mkdir(mode=0o700)
+        sources = {src: split_lines(read(src)) for src in sorted({e["source"] for e in picked if e["line"] is not None})}
+        for i, src in enumerate(sources):
+            copy_atomic(src, op / f"original-{i}-{Path(src).name}")
         items = []
         for n, e in enumerate(picked):
             item = {k: e[k] for k in ("id", "title", "kind", "source", "line", "text", "file")}
             item["new_text"], new_file = plans[e["id"]]
+            if e["line"] is not None:
+                item["before"] = len(find_block(sources[e["source"]], split_lines(e["text"])))
             if new_file is not None:
-                item["new_sha"] = hashlib.sha256(new_file.encode("utf-8", "surrogateescape")).hexdigest()
+                item["new_sha"] = hashlib.sha256(encode(new_file)).hexdigest()
             if e["file"]:
                 item["saved"] = f"{n:03d}-{Path(e['file']).name}"
-                shutil.copy2(e["file"], op / item["saved"])
+                copy_atomic(e["file"], op / item["saved"])
             if dest:
-                item["moved_file"] = str(dest / Path(e["file"]).name) if e["file"] else None
+                item["moved_file"] = str(dest / names[e["id"]]) if e["file"] else None
                 item["moved_line"] = None
                 if e["line"] is not None:
                     item["moved_line"] = e["text"].rstrip("\r\n") + "\n"
+                    if e["file"]:
+                        link = INDEX_LINE.match(e["text"]).group(2)
+                        item["moved_line"] = item["moved_line"].replace(f"]({link})", f"]({names[e['id']]})", 1)
                 elif e["file"]:
-                    item["moved_line"] = f"- [{e['title']}]({Path(e['file']).name})\n"
+                    item["moved_line"] = f"- [{e['title']}]({names[e['id']]})\n"
             items.append(item)
-        manifest = {"id": op.name, "date": time.strftime("%Y-%m-%d %H:%M:%S"), "restored": False, "level": level,
-                    "dest": str(dest) if dest else None, "items": items}
-        # full backup and manifest first, so a crash after this point can be undone
-        for i, src in enumerate(sorted({e["source"] for e in picked if e["line"] is not None})):
-            shutil.copy2(src, op / f"original-{i}-{Path(src).name}")
+        manifest = {"id": op.name, "date": time.strftime("%Y-%m-%d %H:%M:%S"), "time": time.time_ns(),
+                    "restored": False, "applied": False,
+                    "level": level, "dest": str(dest) if dest else None, "items": items}
         self.save_manifest(op, manifest)
+        return op, manifest
 
+    def apply(self, op, manifest, picked, plans, dest):
+        items = {i["id"]: i for i in manifest["items"]}
         if dest:
-            Path(to).expanduser().mkdir(exist_ok=True)
             dest.mkdir(parents=True, exist_ok=True)
             self.set_config("zones", str(dest), True)
-            for item in items:
+            for item in manifest["items"]:
                 if item["moved_file"]:
-                    shutil.copy2(op / item["saved"], item["moved_file"])
+                    copy_atomic(op / item["saved"], item["moved_file"])
             index = dest / "MEMORY.md"
             old = read(index) if index.exists() else ""
-            if old and not old.endswith("\n"):
-                old += "\n"
-            write_atomic(index, old + "".join(i["moved_line"] or "" for i in items))
+            new = old + ("\n" if old and not old.endswith("\n") else "")
+            write_atomic(index, new + "".join(i["moved_line"] or "" for i in manifest["items"]),
+                         expect=old if index.exists() else None)
         by_source = {}
         for e in picked:
             if e["line"] is not None:
                 by_source.setdefault(e["source"], []).append(e)
         for src, entries in by_source.items():
-            lines = read(src).splitlines(keepends=True)
+            old = read(src)
+            lines = split_lines(old)
             for e in sorted(entries, key=lambda x: -x["line"]):
-                size = len(e["text"].splitlines())
+                size = len(split_lines(e["text"]))
                 if "".join(lines[e["line"]:e["line"] + size]) != e["text"]:
                     raise LobotomyError("e_changed", src, op.name)
-                lines[e["line"]:e["line"] + size] = (plans[e["id"]][0] or "").splitlines(keepends=True)
-            write_atomic(src, "".join(lines))
+                lines[e["line"]:e["line"] + size] = split_lines(plans[e["id"]][0] or "")
+            write_atomic(src, "".join(lines), expect=old)
         for e in picked:
-            if e["file"] and plans[e["id"]][1] is None:
-                Path(e["file"]).unlink()
-            elif e["file"]:
-                write_atomic(e["file"], plans[e["id"]][1])
-        return manifest
+            if e["file"]:
+                saved = op / items[e["id"]]["saved"]
+                if Path(e["file"]).read_bytes() != saved.read_bytes():
+                    raise LobotomyError("e_changed", e["file"], op.name)
+                if plans[e["id"]][1] is None:
+                    Path(e["file"]).unlink()
+                else:
+                    write_atomic(e["file"], plans[e["id"]][1])
 
     def save_manifest(self, op, manifest):
         # ASCII output lets non UTF-8 bytes survive the round trip
@@ -584,71 +754,129 @@ class Lobotomy:
 
     def history(self):
         ops = [json.loads(read(m)) for m in self.ops_dir().glob("*/manifest.json")]
-        return sorted(ops, key=lambda o: o["id"], reverse=True)
+        return sorted(ops, key=lambda o: (o["id"][:15], o.get("time", 0)), reverse=True)
 
-    def restore(self, op_id):
-        if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{4}", op_id):
-            raise LobotomyError("e_op")
-        op = self.ops_dir() / op_id
-        if not (op / "manifest.json").is_file():
-            raise LobotomyError("e_op")
-        man = json.loads(read(op / "manifest.json"))
-        if man["restored"]:
-            raise LobotomyError("e_done")
-        for i in man["items"]:
-            saved = op / i["saved"] if i.get("saved") else None
-            now = Path(i["file"]).read_bytes() if saved and Path(i["file"]).exists() else None
-            if now is not None and now != saved.read_bytes() and hashlib.sha256(now).hexdigest() != i.get("new_sha"):
-                raise LobotomyError("e_exists", i["file"])
-        for i in man["items"]:
+    def sweep(self, threshold=PROFILES[DEFAULT]):
+        """Repeat past moves: new risky notes follow the ones already moved from the same memory."""
+        with self.lock():
+            routes, undone = {}, set()
+            for op in reversed(self.history()):
+                for i in op["items"] if op["dest"] else []:
+                    if op["restored"]:
+                        undone.add(i["id"])  # brought back on purpose: leave it there
+                    else:
+                        routes[str(Path(i["source"]).parent)] = op["dest"]
+            todo = {}
+            for e in self.scan(threshold) if routes else []:
+                dest = routes.get(str(Path(e["source"]).parent))
+                if not dest or e["protected"] or not e["movable"] or e["id"] in undone:
+                    continue
+                # a project that already lives in the zone keeps its new notes there too
+                known = e["family"] and any(re.split(r"[-_. ]", f.stem.lower())[0] == e["family"]
+                                            for f in Path(dest).glob("*.md"))
+                if e["flagged"] or known:
+                    todo.setdefault(dest, []).append(e["id"])
+            return [self.cut(ids, dest=Path(dest)) for dest, ids in todo.items()]
+
+    def cleanable(self, entries, named=False):
+        """What automatic cleaning may take: never a protected entry, nor a topic that is report only."""
+        return [e for e in entries if e["flagged"] and not e["protected"] and (named or set(e["flags"]) - REPORT_ONLY)]
+
+    def restore(self, op_id=None):
+        with self.lock():
+            if op_id is None:
+                op_id = next((o["id"] for o in self.history() if not o["restored"]), "")
+            if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{4}", op_id):
+                raise LobotomyError("e_op")
+            op = self.ops_dir() / op_id
+            if not (op / "manifest.json").is_file():
+                raise LobotomyError("e_op")
+            man = json.loads(read(op / "manifest.json"))
+            if man["restored"]:
+                raise LobotomyError("e_done")
+            todo, conflicts = [], []
+            for i in man["items"]:
+                if not i.get("done"):
+                    (todo if self.restorable(op, i) else conflicts).append(i)
+            if not todo:
+                raise LobotomyError("e_exists", ", ".join(i["file"] for i in conflicts))
+            self.restore_items(op, man, todo)
+            for i in todo:
+                i["done"] = True
+            man["restored"] = not conflicts
+            self.save_manifest(op, man)
+            if conflicts:
+                raise LobotomyError("e_partial", len(todo), ", ".join(i["file"] for i in conflicts))
+            return man
+
+    @staticmethod
+    def restorable(op, i):
+        """False when the original path now holds something this operation did not write."""
+        if not i.get("saved") or not Path(i["file"]).exists():
+            return True
+        now = Path(i["file"]).read_bytes()
+        moved = Path(i["moved_file"]) if i.get("moved_file") else None
+        return now == (op / i["saved"]).read_bytes() or hashlib.sha256(now).hexdigest() == i.get("new_sha") \
+            or bool(moved and moved.is_file() and now == moved.read_bytes())
+
+    def restore_items(self, op, man, todo):
+        index = Path(man["dest"]) / "MEMORY.md" if man["dest"] else None
+        there = split_lines(read(index)) if index and index.exists() else []
+        remaining = list(there)
+        for i in todo:
+            text = i["text"]
+            if index and i["moved_line"]:
+                name = f"]({Path(i['moved_file']).name})" if i["moved_file"] else None
+                line = i["moved_line"] if i["moved_line"] in remaining else \
+                    next((x for x in remaining if name and name in x), None)
+                if line:
+                    remaining.remove(line)
+                    if line != i["moved_line"] and i["line"] is not None:  # edited there since: keep the edit
+                        text = line.replace(name, f"]({Path(i['file']).name})", 1)
+            i["back"] = text
             if i.get("saved"):
-                Path(i["file"]).parent.mkdir(parents=True, exist_ok=True)
                 moved = Path(i["moved_file"]) if i.get("moved_file") else None
-                # the moved copy may have been edited since, so it wins over the backup
-                shutil.copy2(moved if moved and moved.exists() else op / i["saved"], i["file"])
+                # the moved copy may have been edited since; before "applied" it may be missing or partial
+                use_moved = moved and man.get("applied", True) and moved.is_file()
+                copy_atomic(moved if use_moved else op / i["saved"], i["file"])
         by_source = {}
-        for i in man["items"]:
+        for i in todo:
             if i["line"] is not None:
                 by_source.setdefault(i["source"], []).append(i)
         for src, entries in by_source.items():
-            text = read(src) if Path(src).exists() else ""
-            lines = text.splitlines(keepends=True)
+            old = read(src) if Path(src).exists() else ""
+            lines = split_lines(old)
             for i in sorted(entries, key=lambda x: x["line"]):
-                block = i["text"].splitlines(keepends=True)
-                if any(lines[k:k + len(block)] == block for k in range(len(lines))):
-                    continue
-                trimmed = (i.get("new_text") or "").splitlines(keepends=True)
-                spots = [k for k in range(len(lines)) if trimmed and lines[k:k + len(trimmed)] == trimmed]
-                if spots:
-                    k = min(spots, key=lambda x: abs(x - i["line"]))
-                    lines[k:k + len(trimmed)] = block
-                    continue
-                at = min(i["line"], len(lines))
-                if at and not lines[at - 1].endswith("\n"):
-                    lines[at - 1] += "\n"
-                if at < len(lines) and not block[-1].endswith("\n"):
-                    block[-1] += "\n"
-                lines[at:at] = block
-            write_atomic(src, "".join(lines))
-        if man["dest"]:
-            index = Path(man["dest"]) / "MEMORY.md"
-            if index.exists():
-                lines = read(index).splitlines(keepends=True)
-                for i in man["items"]:
-                    if i["moved_line"] in lines:
-                        lines.remove(i["moved_line"])
-                write_atomic(index, "".join(lines))
-            for i in man["items"]:
-                if i["moved_file"]:
-                    Path(i["moved_file"]).unlink(missing_ok=True)
-        man["restored"] = True
-        self.save_manifest(op, man)
-        return man
+                if len(find_block(lines, split_lines(i["text"]))) < i.get("before", 1):
+                    self.put_back(lines, i)
+            write_atomic(src, "".join(lines), expect=old if Path(src).exists() else None)
+        if index and index.exists():
+            write_atomic(index, "".join(remaining), expect="".join(there))
+        for i in todo:
+            if i.get("moved_file"):
+                Path(i["moved_file"]).unlink(missing_ok=True)
+
+    @staticmethod
+    def put_back(lines, i):
+        block = split_lines(i["back"])
+        trimmed = split_lines(i.get("new_text") or "")
+        spots = find_block(lines, trimmed)
+        if spots:
+            k = min(spots, key=lambda x: abs(x - i["line"]))
+            lines[k:k + len(trimmed)] = block
+            return
+        at = min(i["line"], len(lines))
+        if at and not lines[at - 1].endswith("\n"):
+            lines[at - 1] += "\n"
+        if at < len(lines) and not block[-1].endswith("\n"):
+            block[-1] += "\n"
+        lines[at:at] = block
 
     def set_config(self, key, value, on):
-        self.config[key] = [v for v in self.config[key] if v != value] + ([value] if on else [])
-        self.ops_dir()
-        write_atomic(self.config_path, json.dumps(self.config, indent=1, ensure_ascii=False))
+        with self.lock():
+            self.load_config()  # another process may have changed it
+            self.config[key] = [v for v in self.config[key] if v != value] + ([value] if on else [])
+            write_atomic(self.config_path, json.dumps(self.config, indent=1, ensure_ascii=False))
 
     def allow(self, ident, on=True):
         if ident not in {e["id"] for e in self.scan()}:
@@ -661,17 +889,23 @@ class Lobotomy:
 
 # ---------- web ----------
 def public(e):
-    d = dict(e, text=clean(e["text"]))
-    d["body"] = clean(read(e["file"])) if e["file"] else ""
-    return d
+    return dict(e, text=clean(e["text"]), body=clean(read(e["file"])) if e["file"] else "")
 
 
-def make_handler(lob, token, port, lang="en"):
+def make_handler(lob, token, port, lang="en", codes=()):
+    codes = set(codes)  # one-time codes, exchanged for the token
     page = (HERE / "web.html").read_bytes()
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     def scoped(b):
         return Lobotomy(None if lob.use_env else lob.home, lob.projects, [b["flag"]] if b.get("flag") else None)
+
+    def exchange(b):
+        with MUTEX:
+            if b["code"] not in codes:
+                raise LobotomyError("e_token")
+            codes.remove(b["code"])
+        return {"token": token}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -699,7 +933,7 @@ def make_handler(lob, token, port, lang="en"):
             # Host check stops DNS rebinding, the token stops other pages and other local users
             if self.headers.get("Host") not in hosts:
                 self.fail(403, "e_request")
-            elif self.path != "/" and not secrets.compare_digest(
+            elif self.path not in ("/", "/api/open") and not secrets.compare_digest(
                     self.headers.get("X-Token", "").encode("latin-1", "replace"), token.encode()):
                 self.fail(403, "e_token")
             else:
@@ -712,18 +946,22 @@ def make_handler(lob, token, port, lang="en"):
                 return self.reply(200, page, "text/html")
             if self.path != "/api/state":
                 return self.fail(404, "e_request")
-            self.run(lambda _: {"entries": [public(e) for e in lob.scan()], "extras": lob.scan_extras(), "flags": FLAGS,
+            self.run(lambda _: {"entries": [dict(e, text=clean(e["text"])) for e in lob.scan()], "extras": lob.scan_extras(), "flags": FLAGS,
                                 "agents": {k: v["name"] for k, v in AGENTS.items()},
-                                "history": [{"id": o["id"], "date": o["date"], "dest": o["dest"], "level": o.get("level", "entry"),
+                                "history": [{"id": o["id"], "date": o["date"], "dest": o.get("to") or o["dest"], "level": o.get("level", "entry"),
                                              "restored": o["restored"],
                                              "titles": [i["title"] for i in o["items"]]} for o in lob.history()],
-                                "profiles": PROFILES, "profile": DEFAULT, "levels": LEVELS, "fileFactor": FILE_FACTOR, "relatedShare": RELATED_SHARE,
+                                "profiles": PROFILES, "profile": DEFAULT, "levels": LEVELS,
+                                "fileFactor": FILE_FACTOR, "relatedShare": RELATED_SHARE, "reportOnly": sorted(REPORT_ONLY),
                                 "locales": LOCALES, "lang": lang})
 
         def do_POST(self):
             if not self.guarded():
                 return
-            actions = {"/api/cut": lambda b: {"id": scoped(b).cut(b["ids"], b.get("to") or None, level=b.get("level", "entry"),
+            if self.path == "/api/open":
+                return self.run(exchange)
+            actions = {"/api/show": lambda b: {"body": public(lob.select([b["id"]], True)[0])["body"]},
+                       "/api/cut": lambda b: {"id": scoped(b).cut(b["ids"], b.get("to") or None, level=b.get("level", "entry"),
                                                              threshold=int(b.get("threshold", 3)), at=b.get("at"))["id"]},
                        "/api/preview": lambda b: scoped(b).preview(lob.select([b["id"]], True)[0], b["level"],
                                                              int(b.get("threshold", 3)), b.get("at")),
@@ -754,15 +992,16 @@ def make_handler(lob, token, port, lang="en"):
 
 
 def serve(lob, port, open_browser, lang):
-    token = secrets.token_urlsafe(24)
+    token, code = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
     srv = ThreadingHTTPServer(("127.0.0.1", port), BaseHTTPRequestHandler)
     port = srv.server_address[1]
-    srv.RequestHandlerClass = make_handler(lob, token, port, lang)
+    srv.RequestHandlerClass = make_handler(lob, token, port, lang, [code])
     url = f"http://127.0.0.1:{port}/#{token}"
     print(f"Lob0toMY: {url}\n(Ctrl+C)", flush=True)
     if open_browser:
         import webbrowser
-        webbrowser.open(url)
+        # other local users can read a browser's command line, so it only gets a code that works once
+        webbrowser.open(f"http://127.0.0.1:{port}/#code={code}")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -775,7 +1014,7 @@ def show_entries(entries, lang):
         tag = f"  [{tr(lang, 'protected')}: {tr(lang, e['protected'])}]" if e["protected"] else ""
         labels = f"{e['related']}-* | " if e.get("related") else ""
         labels += ", ".join(h["label"] + ("*" if h.get("in_file") else "") for h in e["hits"][:6])
-        print(f"{e['id']}  {e['line_score']:>3} / {e['file_score']:<3} {e['title'][:60]}{tag}\n"
+        print(f"{e['id']}  {e['line_score']:>3} / {e['file_score']:<3} {clean(e['title'])[:60]}{tag}\n"
               f"{'':12}{AGENTS[e['agent']]['name']} | {', '.join(e['flags']) or '-'} | {labels}")
 
 
@@ -819,7 +1058,15 @@ def xray(lob, lang):
         bars({a: n for a in AGENTS if (n := sum(a == e["agent"] for e in flagged))}, lambda a: AGENTS[a]["name"])
     print(f"  {tr(lang, 'x_mcp', len(lob.scan_extras()))}\n  {tr(lang, 'x_safe')}\n")
     if flagged:
-        print("  lob0tomy test\n  lob0tomy auto --to ~/pentest --dry-run\n")
+        todo = lob.cleanable(everyday)
+        print("  lob0tomy test")
+        if any(e["movable"] for e in todo):
+            print("  lob0tomy auto --to ~/pentest --dry-run")
+        elif any(e["kind"] == "memory" for e in todo):
+            print("  lob0tomy auto --dry-run")
+        elif todo:
+            print("  lob0tomy auto --include-instructions --dry-run")
+        print()
     for flag, url in PROGRAMS.items():
         if any(flag in e["flags"] for e in flagged):
             print(f"  {tr(lang, 'x_program', flag)}\n  {url}\n")
@@ -864,11 +1111,11 @@ def check(lob, path, threshold, lang):
             found += 1
             flags = [f for f, v in lob.by_flag(hits).items() if v >= threshold]
             print(f"{n:>5}  {', '.join(flags)} | {', '.join(h['label'] for h in hits)}\n       {clean(line.strip())[:160]}")
-    print(("\n" if found else "") + tr(lang, "summary", found, len(text.splitlines()), 0))
+    print(("\n" if found else "") + tr(lang, "check_sum", found, len(text.splitlines())))
     return 1 if found else 0
 
 
-def compare(agent, model, deep, lang):
+def compare(agent, model, deep, lang, times=1):
     exe, spec = launcher(agent)
     model = model or spec.get("default_model")
     runs = [("t_with", (), {})]
@@ -876,13 +1123,19 @@ def compare(agent, model, deep, lang):
         runs += [(x["label"], x.get("args", ()), x.get("env", {})) for x in spec.get("layers", [])]
     if "isolate" in spec:
         runs.append(("t_without", spec["isolate"], spec.get("isolate_env", {})))
-    print(f"{AGENTS[agent]['name']}{' / ' + model if model else ''}: {QUESTION}\n{tr(lang, 't_cost', len(runs))}\n",
+    print(f"{AGENTS[agent]['name']}{' / ' + model if model else ''}: {QUESTION}\n{tr(lang, 't_cost', len(runs) * times)}\n",
           flush=True)
-    with ThreadPoolExecutor(len(runs)) as pool:
-        results = list(pool.map(lambda x: ask(exe, spec, model, x[1], x[2]), runs))
+    with ThreadPoolExecutor(6) as pool:
+        replies = list(pool.map(lambda x: ask(exe, spec, model, x[1], x[2]), [x for x in runs for _ in range(times)]))
+    results, counts = [], []
+    for n in range(len(runs)):
+        # safeguards are not constant: one flag among several tries is enough to count as flagged
+        same = sorted(replies[n * times:(n + 1) * times], key=lambda x: ("flagged", "unanswered", "error", "ok").index(x[0]))
+        results.append(same[0])
+        counts.append(f" {sum(x[0] == same[0][0] for x in same)}/{times}" if times > 1 else "")
     marks = {"ok": "✓", "flagged": "✗", "unanswered": "✗", "error": "?"}
-    for (label, _, _), (state, code) in zip(runs, results):
-        print(f"  {marks[state]} {tr(lang, label)}: {tr(lang, 't_' + state)}{f' [{code}]' if code else ''}")
+    for (label, _, _), (state, code), count in zip(runs, results, counts):
+        print(f"  {marks[state]} {tr(lang, label)}: {tr(lang, 't_' + state)}{count}{f' [{code}]' if code else ''}")
     usual, last = results[0][0], results[-1][0]
     blocked = ("flagged", "unanswered")
     if usual == "ok":
@@ -897,47 +1150,69 @@ def compare(agent, model, deep, lang):
     enough = [tr(lang, x[0]) for x, (state, _) in zip(runs[1:-1], results[1:-1]) if state == "ok"]
     if verdict == "t_cause" and enough:
         print(tr(lang, "t_enough", "; ".join(enough)))
+    if verdict == "t_cause":
+        print("lob0tomy auto --to ~/pentest --dry-run" if agent == "claude" else "lob0tomy auto --dry-run")
     code = results[0][1]
     if code in PROGRAMS:
         print(f"{tr(lang, 'x_program', code)}\n{PROGRAMS[code]}")
 
 
 def build_parser(lang):
-    ap = argparse.ArgumentParser(prog="lob0tomy", description=tr(lang, "about"))
-    ap.add_argument("--lang", choices=LOCALES)
-    ap.add_argument("--home", metavar="DIR")
-    ap.add_argument("--project", action="append", default=[], metavar="DIR")
-    sub = ap.add_subparsers(dest="cmd")
+    def t(key, *args):
+        return tr(lang, key, *args).replace("%", "%%")
+
+    def finish(p):
+        p.add_argument("-h", "--help", action="help", help=t("o_help"))
+        p._optionals.title = t("o_options")
+        return p
+
+    ap = finish(argparse.ArgumentParser(prog="lob0tomy", description=t("about"), add_help=False))
+    ap.add_argument("--version", action="version", version=f"lob0tomy {__version__}", help=t("o_version"))
+    ap.add_argument("--lang", choices=LOCALES, help=t("o_lang"))
+    ap.add_argument("--home", metavar="DIR", help=t("o_home"))
+    ap.add_argument("--project", action="append", default=[], metavar="DIR", help=t("o_project"))
+    sub = ap.add_subparsers(dest="cmd", title=t("o_commands"), metavar="")
 
     def add(name, *args):
-        p = sub.add_parser(name, help=tr(lang, "h_" + name), description=tr(lang, "h_" + name))
+        p = finish(sub.add_parser(name, help=t("h_" + name), description=t("h_" + name), add_help=False))
         for a, kw in args:
             p.add_argument(a, **kw)
         return p
 
-    level = [("--profile", {"choices": PROFILES}), ("--threshold", {"type": int}),
-             ("--flag", {"choices": FLAGS, "action": "append"}), ("--model", {})]
-    flag = {"action": "store_true"}
-    grain = ("--level", {"choices": LEVELS, "default": "entry",
-                         "help": "; ".join(f"{x}: {tr(lang, 'l_' + x)}" for x in LEVELS)})
-    ids, one, force = ("ids", {"nargs": "+", "metavar": "ID"}), ("id", {"metavar": "ID"}), ("--force", flag)
+    def level(default):
+        return [("--profile", {"choices": PROFILES, "help": t("o_profile", default)}),
+                ("--threshold", {"type": int, "metavar": "N", "help": t("o_threshold")}),
+                ("--flag", {"choices": FLAGS, "action": "append", "help": t("o_flag")}),
+                ("--model", {"help": t("o_model")})]
+
+    def flag(name, key):
+        return name, {"action": "store_true", "help": t(key)}
+
+    def grain(choices):
+        return "--level", {"choices": choices, "default": "entry",
+                           "help": "; ".join(f"{x}: {t('l_' + x)}" for x in choices)}
+    ids, one = ("ids", {"nargs": "+", "metavar": "ID"}), ("id", {"metavar": "ID"})
+    force, dry = flag("--force", "o_force"), flag("--dry-run", "o_dry")
+    who = ("--agent", {"choices": [k for k, v in AGENTS.items() if "run" in v], "help": t("o_agent")})
     add("xray")
-    add("agents")
-    who = ("--agent", {"choices": [k for k, v in AGENTS.items() if "run" in v], "default": "claude"})
-    add("test", who, ("--model", {}), ("--deep", flag))
+    add("test", who, ("--model", {"help": t("o_ask_model")}), flag("--deep", "o_deep"),
+        ("--times", {"type": int, "choices": range(1, 11), "default": 1, "metavar": "N", "help": t("o_times")}))
+    add("auto", *level(DEFAULT), grain(LEVELS), ("--to", {"metavar": "DIR", "help": t("o_to")}), dry,
+        flag("--include-instructions", "o_include"))
+    add("restore", ("op", {"metavar": "ID", "nargs": "?"}))
+    add("web", ("--port", {"type": int, "default": 8666, "help": t("o_port")}), flag("--no-open", "o_open"))
+    add("sweep")
     add("run", who, ("args", {"nargs": argparse.REMAINDER}))
-    add("scan", *level, ("--all", flag), ("--json", flag))
-    add("auto", *level, grain, ("--to", {"metavar": "DIR"}), ("--dry-run", flag), ("--include-instructions", flag))
-    add("check", ("file", {"metavar": "FILE"}), *level)
+    add("agents")
+    add("scan", *level(DEFAULT), flag("--all", "o_all"), flag("--json", "o_json"))
+    add("check", ("file", {"metavar": "FILE"}), *level("strict"))
     add("show", one)
-    add("cut", ids, *level, grain, ("--at", {"type": int, "metavar": "LINE", "help": tr(lang, "at")}), ("--dry-run", flag), force)
-    add("move", ids, ("--level", {"choices": LEVELS[:2], "default": "entry"}), ("--to", {"metavar": "DIR", "required": True}), force)
+    add("cut", ids, *level("strict"), grain(LEVELS), ("--at", {"type": int, "metavar": "LINE", "help": t("at")}), dry, force)
+    add("move", ids, grain(LEVELS[:2]), ("--to", {"metavar": "DIR", "required": True, "help": t("o_to")}), force)
     add("allow", one)
     add("unallow", one)
-    add("zone", ("dir", {"metavar": "DIR"}), ("--remove", flag))
+    add("zone", ("dir", {"metavar": "DIR"}), flag("--remove", "o_remove"))
     add("history")
-    add("restore", ("op", {"metavar": "ID"}))
-    add("web", ("--port", {"type": int, "default": 8666}), ("--no-open", flag))
     return ap
 
 
@@ -945,10 +1220,13 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
-    pre = argparse.ArgumentParser(add_help=False)
-    pre.add_argument("--lang")
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    pre.add_argument("--lang", choices=LOCALES)
     argv = sys.argv[1:] if argv is None else argv
-    lang = pick_lang(pre.parse_known_args(argv)[0].lang)
+    known, rest = pre.parse_known_args(argv)
+    lang = pick_lang(known.lang)
+    if "run" not in argv:  # its arguments belong to the agent
+        argv = rest
     a = build_parser(lang).parse_args(argv)
     try:
         return dispatch(a, lang)
@@ -960,10 +1238,14 @@ def main(argv=None):
 
 
 def dispatch(a, lang):
+    if a.cmd in ("run", "test") and not a.agent:
+        here = [k for k, spec in AGENTS.items() if "run" in spec and shutil.which(spec["run"]["cmd"][0])
+                and (a.cmd == "test" or "isolate" in spec["run"])]
+        a.agent = here[0] if here else "claude"
     if a.cmd == "run":
         return run_clean(a.agent, a.args[1:] if a.args[:1] == ["--"] else a.args)
     if a.cmd == "test":
-        compare(a.agent, a.model, a.deep, lang)
+        compare(a.agent, a.model, a.deep, lang, a.times)
         return 0
     flags = getattr(a, "flag", None) or (flags_for(a.model) if getattr(a, "model", None) else None)
     lob = Lobotomy(a.home, a.project, flags)
@@ -1000,33 +1282,38 @@ def dispatch(a, lang):
             print(tr(lang, "mcp_hint"))
         print("\n" + tr(lang, "summary", len(flagged), len(entries), sum(bool(e["protected"]) for e in flagged)))
     elif a.cmd == "auto":
-        instructions = a.include_instructions and not a.to
-        dest = str(lob.project_memory(a.to)) if a.to else None
-        todo = [e for e in flagged if not e["protected"] and (e["kind"] == "memory" or instructions)
-                and str(Path(e["source"]).parent) != dest]
-        if a.to:
-            stay = [e for e in todo if not e["movable"]]
-            todo = [e for e in todo if e["movable"]]
-            if stay:
-                print(tr(lang, "stay", len(stay)) + "\n")
         if a.to and a.level not in LEVELS[:2]:
             raise LobotomyError("e_level")
+        instructions = a.include_instructions and not a.to
+        dest = str(lob.project_memory(a.to)) if a.to else None
+        able = [e for e in lob.cleanable(entries, bool(flags)) if str(Path(e["source"]).parent) != dest]
+        todo = [e for e in able if (e["movable"] if a.to else e["kind"] == "memory" or instructions)]
         if a.level == "project" and todo:
             todo = lob.select([e["id"] for e in todo], level="project")
         show_entries(todo, lang)
         if a.dry_run and a.level not in LEVELS[:2]:
             show_preview(lob, todo, lang, a.level, limit)
+        print()
+        others = sum(e["kind"] == "memory" and not e["movable"] for e in able) if a.to else 0
+        skipped = 0 if instructions else sum(e["kind"] == "instruction" for e in able)
+        named = sum(e["flagged"] and not e["protected"] for e in entries) - len(lob.cleanable(entries, bool(flags)))
+        for key, args in (("stay", (others,)), ("instr", (skipped,)), ("only", (*sorted(REPORT_ONLY), named))):
+            if args[-1]:
+                print(tr(lang, key, *args))
         if a.dry_run or not todo:
-            print("\n" + tr(lang, "dry", len(todo)))
+            print(tr(lang, "dry_to", len(todo), a.to) if a.to else tr(lang, "dry", len(todo)))
         else:
             op = lob.cut([e["id"] for e in todo], a.to, level=a.level, threshold=limit)
-            print("\n" + tr(lang, "done", len(op["items"]), op["id"]))
+            print(tr(lang, "done", len(op["items"]), op["id"]) + "\n" + tr(lang, "next"))
+    elif a.cmd == "sweep":
+        for op in lob.sweep():
+            print(tr(lang, "done", len(op["items"]), op["id"]))
     elif a.cmd == "show":
         e = next((x for x in lob.scan() if x["id"] == a.id), None)
         if not e:
             raise LobotomyError("e_missing", a.id)
         show_entries([e], lang)
-        print(f"\n{e['source']}\n{clean(e['text'])}\n" + "\n".join(
+        print(f"\n{clean(e['source'])}\n{clean(e['text'])}\n" + "\n".join(
             f"{n:>4}  {x}" for n, x in enumerate(public(e)["body"].splitlines(), 1)))
     elif a.cmd in ("cut", "move"):
         at = getattr(a, "at", None)
@@ -1044,8 +1331,8 @@ def dispatch(a, lang):
         lob.zone(a.dir, not a.remove)
     elif a.cmd == "history":
         for o in lob.history():
-            state = f"[{tr(lang, 'restored', o['id'])}]" if o["restored"] else f"-> {o['dest'] or tr(lang, 'cut')}"
-            print(f"{o['id']}  {len(o['items']):>4}  {state}")
+            state = f"[{tr(lang, 'undone')}]" if o["restored"] else f"-> {o.get('to') or o['dest'] or tr(lang, 'quarantined')}"
+            print(f"{o['id']}  {len(o['items']):>4}  {clean(state)}")
     elif a.cmd == "restore":
         print(tr(lang, "restored", len(lob.restore(a.op)["items"])))
     elif a.cmd == "web":

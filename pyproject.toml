@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lob0tomy"
-version = "0.2.0"
-description = "Keep security-work context out of your AI agent's everyday memory"
+version = "0.3.0"
+description = "Find the memories that make your AI agent flag harmless questions, and move them out of the way"
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}

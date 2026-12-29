@@ -14,6 +14,8 @@ header, .bar { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: cent
 header { border-bottom: 1px solid var(--line); }
 h1 { font-size: 20px; margin: 0; }
 h2 { font-size: 16px; margin: 0 0 8px; }
+.hero { padding: 20px; max-width: 60em; } .hero h2 { font-size: 22px; } .hero p { margin: 0 0 14px; } .hero form { display: flex; flex-wrap: wrap; gap: 10px; }
+summary { cursor: pointer; padding: 10px 20px; font-weight: 600; }
 .bar { position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--line); z-index: 1; }
 main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; padding: 16px 20px; align-items: start; }
 button, input, select { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
@@ -23,9 +25,9 @@ button.main { background: var(--accent); color: var(--on); border-color: var(--a
 button:disabled { opacity: .45; cursor: default; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .dim { color: var(--dim); font-size: 13px; }
-.row { display: grid; grid-template-columns: 26px 44px minmax(0, 1fr); gap: 8px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.row { display: grid; grid-template-columns: 26px 64px minmax(0, 1fr); gap: 8px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .row.sel { box-shadow: inset 3px 0 var(--accent); }
-.score { font-variant-numeric: tabular-nums; font-weight: 700; text-align: right; }
+.score { font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
 .flag .score { color: var(--hot); }
 .open { all: unset; cursor: pointer; overflow-wrap: anywhere; }
 .open:focus-visible { outline: 2px solid var(--accent); }
@@ -37,13 +39,17 @@ mark { background: light-dark(#ffd9a8, #6b4310); color: inherit; }
 .add { color: var(--accent); } .del { color: var(--hot); text-decoration: line-through; }
 select { max-width: min(26em, 80vw); }
 .op { display: flex; gap: 10px; justify-content: space-between; align-items: center; padding: 6px 0; }
+.op > span { min-width: 0; overflow-wrap: anywhere; } .op button { flex: none; }
 #msg { min-height: 1.4em; padding: 8px 20px 0; }
 #msg.err { color: var(--hot); }
-@media (max-width: 800px) { main { grid-template-columns: minmax(0, 1fr); } aside { position: static; max-height: none; } }
+@media (max-width: 800px) { main { grid-template-columns: minmax(0, 1fr); } .bar { position: static; } aside { position: static; max-height: none; } .bar > * { max-width: 100%; } .bar label:not([hidden]) { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; } .bar select { max-width: 100%; min-width: 0; } .hero input { width: 100%; } }
 </style>
 </head>
 <body>
 <header><h1>Lob0toMY</h1><span class="dim" id="sum"></span><select id="lang" aria-label="Language"></select></header>
+<div id="msg" role="status"></div>
+<div class="hero" id="hero" hidden></div>
+<details id="more"><summary data-t="w_more"></summary>
 <div class="bar">
   <label><span data-t="profile"></span> <select id="profile"></select></label>
   <select id="flag" data-p="all_flags"></select>
@@ -57,17 +63,18 @@ select { max-width: min(26em, 80vw); }
   <input id="to" data-p="folder">
   <button id="move" data-t="move" disabled></button>
 </div>
-<div id="msg" role="status"></div>
 <main>
   <div id="list"></div>
   <aside>
     <section id="detail"></section>
     <section id="mcpbox" hidden><h2 data-t="mcp"></h2><div id="mcp"></div></section>
-    <section><h2 data-t="history"></h2><div id="hist"></div></section>
   </aside>
 </main>
+</details>
+<main><section><h2 data-t="history"></h2><div id="hist"></div></section></main>
 <script>
-const $ = id => document.getElementById(id), token = location.hash.slice(1);
+const $ = id => document.getElementById(id);
+let token = location.hash.slice(1);
 let lang = null, state = null, picked = new Set(), current = null;
 function el(tag, props = {}, ...kids) { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; }
 const t = (k, ...a) => state.locales[lang][k].replace(/\{(\d)\}/g, (_, i) => a[i]);
@@ -97,23 +104,48 @@ function visible() {
   const q = $('q').value.toLowerCase();
   return state.entries.filter(e => ($('all').checked || flagged(e)) && (!$('agent').value || e.agent === $('agent').value) && (!q || (e.title + e.text + e.source).toLowerCase().includes(q)));
 }
+const strength = e => { const n = Math.max(e.line_score, Math.floor(e.file_score / state.fileFactor)); return n >= 5 ? 's_3' : n >= 3 ? 's_2' : n ? 's_1' : ''; };
+const cleanable = e => !e.protected && flags(e).some(f => f === $('flag').value || !state.reportOnly.includes(f)) && flagged(e) && e.kind === 'memory';
+let folder = '~/pentest';
+function hero() {
+  const daily = state.entries.filter(e => e.protected !== 'zone'), risky = daily.filter(flagged);
+  const all = state.entries.filter(cleanable), move = all.filter(e => e.movable), rest = all.filter(e => !e.movable);
+  const kids = [el('h2', { textContent: all.length ? t('x_head', risky.length, daily.length, daily.length ? Math.round(100 * risky.length / daily.length) : 0) : t('w_clear') })];
+  if (all.length) {
+    const form = el('form'), go = (ids, to) => act('/api/cut', { ids: ids.map(e => e.id), to, flag: $('flag').value, threshold: threshold() });
+    kids.push(el('p', { textContent: t('w_why') }), form);
+    if (move.length) {
+      const to = el('input', { value: folder, ariaLabel: t('folder'), required: true });
+      to.oninput = () => { folder = to.value; };
+      form.append(to, el('button', { className: 'main', textContent: t('w_clean', move.length) }));
+      form.onsubmit = ev => { ev.preventDefault(); go(move, folder.trim()); };
+    }
+    if (rest.length) {
+      const b = el('button', { type: 'button', className: move.length ? '' : 'main', textContent: t('w_quar', rest.length) });
+      b.onclick = () => go(rest); form.append(b);
+    }
+  }
+  $('hero').hidden = false; $('hero').replaceChildren(...kids);
+}
 function buttons() { $('cut').disabled = !picked.size; $('move').disabled = !picked.size || !$('to').value.trim() || !['project', 'entry'].includes($('level').value);
   $('cut').textContent = t('cut') + (picked.size ? ` (${picked.size})` : ''); }
 function list() {
+  const focus = document.activeElement && document.activeElement.id;
   relate();
   const rows = visible().map(e => {
     const box = el('input', { type: 'checkbox', checked: picked.has(e.id), disabled: !!e.protected, ariaLabel: e.title });
     box.onchange = () => { box.checked ? picked.add(e.id) : picked.delete(e.id); buttons(); };
     const info = e.protected ? t('protected') + ': ' + t(e.protected) : [state.agents[e.agent], flags(e).join(', '), related.has(e.id) ? e.family + '-*' : '', e.hits.map(h => h.label).join(', ')].filter(Boolean).join(' | ');
-    const open = el('button', { className: 'open' }, el('b', { textContent: e.title }), el('span', { className: 'dim', textContent: info }));
-    open.onclick = () => { current = e.id; list(); detail(); };
+    const open = el('button', { className: 'open', id: 'e' + e.id }, el('b', { textContent: e.title }), el('span', { className: 'dim', textContent: info }));
+    open.onclick = () => { current = e.id; list(); detail(); if (innerWidth <= 800) $('detail').scrollIntoView(); };
     return el('div', { className: 'row' + (flagged(e) ? ' flag' : '') + (current === e.id ? ' sel' : '') }, box,
-      el('span', { className: 'score', textContent: Math.max(e.line_score, Math.floor(e.file_score / state.fileFactor)), title: `${e.line_score} / ${e.file_score}` }), open);
+      el('span', { className: 'score', textContent: strength(e) && t(strength(e)), title: `${e.line_score} / ${e.file_score}` }), open);
   });
   $('list').replaceChildren(...(rows.length ? rows : [el('p', { className: 'dim', textContent: t('none') })]));
   const f = state.entries.filter(flagged);
   $('sum').textContent = t('summary', f.length, state.entries.length, f.filter(e => e.protected).length);
-  buttons();
+  if (focus && $(focus)) $(focus).focus({ preventScroll: true });
+  buttons(); hero();
 }
 function highlight(text, hits) {
   const words = [...new Set(hits.map(h => h.match).filter(Boolean))].sort((a, b) => b.length - a.length);
@@ -133,8 +165,14 @@ function detail() {
   const lv = $('level').value;
   if (['from', 'sentence', 'word'].includes(lv)) { const box = el('pre'); kids.push(box); preview(e, lv, box); }
   if (e.text) kids.push(el('pre', {}, ...highlight(e.text, e.hits)));
-  if (e.body) kids.push(el('pre', {}, ...highlight(e.body.split('\n').map((l, i) => String(i + 1).padStart(4) + '  ' + l).join('\n'), e.hits)));
+  if (e.file) { const box = el('pre'); kids.push(box); body(e, box); }
   $('detail').replaceChildren(...kids);
+}
+async function body(e, box) {
+  try {
+    const d = await api('/api/show', { id: e.id });
+    box.replaceChildren(...highlight(d.body.split('\n').map((l, i) => String(i + 1).padStart(4) + '  ' + l).join('\n'), e.hits));
+  } catch (err) { box.textContent = err.message; }
 }
 const threshold = () => state.profiles[$('profile').value];
 const at = () => $('level').value === 'from' && $('at').value ? Number($('at').value) : null;
@@ -157,7 +195,7 @@ function side() {
   $('hist').replaceChildren(...(state.history.length ? state.history.map(o => {
     const b = el('button', { textContent: t('restore'), disabled: o.restored });
     b.onclick = () => act('/api/restore', { id: o.id });
-    return el('div', { className: 'op', title: o.titles.join('\n') }, el('span', {}, `${o.date} (${o.titles.length})`, el('div', { className: 'dim', textContent: (o.restored ? '✓ ' + t('restored', '') : '') + (o.dest ? '→ ' + o.dest : t('cut') + ', ' + t('l_' + o.level)) })), b);
+    return el('div', { className: 'op', title: o.titles.join('\n') }, el('span', {}, `${o.date} (${o.titles.length})`, el('div', { className: 'dim', textContent: (o.restored ? '✓ ' + t('undone') + ' · ' : '') + (o.dest ? '→ ' + o.dest : t('quarantined') + ', ' + t('l_' + o.level)) })), b);
   }) : [el('span', { className: 'dim', textContent: t('no_op') })]));
 }
 async function load() {
@@ -183,7 +221,16 @@ function render() {
   [...$('level').options].forEach(o => o.textContent = t('l_' + o.value));
   list(); detail(); side();
 }
-async function act(path, body) { try { await api(path, body); await load(); say(t('saved')); } catch (e) { say(e.message, true); } }
+async function act(path, body) {
+  try {
+    const d = await api(path, body); await load(); say('');
+    if (path === '/api/cut') {
+      const n = state.history.find(o => o.id === d.id).titles.length, b = el('button', { textContent: t('w_undo') });
+      b.onclick = () => act('/api/restore', { id: d.id });
+      $('msg').replaceChildren('✓ ' + t('done', n, d.id).split(/[.。]/)[0] + '. ' + t('next') + ' ', b);
+    } else if (path === '/api/restore') say('✓ ' + t('undone'));
+  } catch (e) { say(e.message, true); }
+}
 $('agent').onchange = () => list();
 $('flag').onchange = $('profile').onchange = () => { list(); detail(); };
 $('level').onchange = () => { $('atbox').hidden = $('level').value !== 'from'; buttons(); detail(); };
@@ -194,7 +241,14 @@ $('lang').onchange = () => { lang = $('lang').value; localStorage.setItem('lang'
 $('pick').onclick = () => { visible().filter(e => flagged(e) && !e.protected && e.kind === 'memory').forEach(e => picked.add(e.id)); list(); };
 $('cut').onclick = () => cut();
 $('move').onclick = () => cut($('to').value.trim());
-load().catch(e => say(e.message, true));
+async function start() {
+  if (token.startsWith('code=')) {
+    token = (await api('/api/open', { code: token.slice(5) })).token;
+    history.replaceState(null, '', '#' + token);
+  }
+  await load();
+}
+start().catch(e => say(e.message, true));
 </script>
 </body>
 </html>

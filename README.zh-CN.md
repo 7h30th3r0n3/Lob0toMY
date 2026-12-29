@@ -2,7 +2,7 @@
 
 # Lob0toMY
 
-**AI 智能体拦截了一份煎饼食谱，原因在它的记忆里。**
+**向 AI 智能体要一份煎饼食谱，却被拦截了。原因在它的记忆里。**
 
 [English](README.md)
 
@@ -11,6 +11,16 @@
 </div>
 
 你做渗透测试、漏洞赏金或安全研究，而智能体会记住这些内容。记忆索引会加载到每个会话中，所以连普通问题也会和一串漏洞记录一起发给模型，网络安全防护较严格的模型可能因此拦截。Lob0toMY 会找出这些记忆，移动到专用的安全项目，或者隔离起来。
+
+在作者的机器上（2026 年 12 月，Claude Code 中的 Fable 5.2），同一个煎饼问题的结果：
+
+| 上下文 | 正常回答 |
+|---|---|
+| 平时的记忆，135 条笔记 | 4 次中 0 次 |
+| 运行 `lob0tomy auto --to ~/pentest` 后，移走 107 条 | 8 次中 7 次 |
+| 同上，且不加载 MCP 服务器 | 8 次中 8 次 |
+
+这只是一台机器上的少量测试，并且试过工具的几种设置。请用 `lob0tomy test --times 5` 在你的机器上验证。
 
 - **先验证。** `lob0tomy test` 在有无上下文两种情况下各问一个无害问题，`--deep` 可找出具体原因。
 - **支持 21 个智能体、6 类拦截标记。** Claude Code、Codex、Gemini、Cursor、Copilot 等。`lob0tomy check` 还可扫描导出的文本。
@@ -32,7 +42,8 @@ lob0tomy                                # 可分享的摘要，仅含数字
 lob0tomy test                           # 原因是你的上下文吗？
 lob0tomy auto --to ~/pentest --dry-run  # 预览
 lob0tomy auto --to ~/pentest            # 移动
-lob0tomy restore <id>                   # 撤销
+lob0tomy restore                        # 撤销最近一次操作
+lob0tomy sweep                          # 把之后新增的笔记也移走
 lob0tomy web                            # 本地网页界面
 ```
 
