@@ -76,7 +76,22 @@ async function api(path, body) {
   const r = await fetch(path, { method: body ? 'POST' : 'GET', headers: { 'X-Token': token, 'X-Lang': lang || '' }, body: body && JSON.stringify(body) });
   const d = await r.json(); if (!r.ok) throw new Error(d.error); return d;
 }
-const flags = e => { const n = threshold(); return state.flags.filter(f => (e.line_flags[f] || 0) >= n || (e.file_flags[f] || 0) >= n * state.fileFactor); };
+const own = e => { const n = threshold(); return state.flags.filter(f => (e.line_flags[f] || 0) >= n || (e.file_flags[f] || 0) >= n * state.fileFactor); };
+let related = new Map();
+function relate() {
+  const groups = new Map(); related = new Map();
+  for (const e of state.entries) if (e.family && !e.protected) {
+    const k = e.source.replace(/[^\\/]*$/, '') + '\n' + e.family; groups.set(k, [...(groups.get(k) || []), e]);
+  }
+  for (const m of groups.values()) {
+    const risky = m.filter(e => own(e).length);
+    if (risky.length >= 2 && risky.length >= state.relatedShare * m.length) {
+      const all = state.flags.filter(f => risky.some(e => own(e).includes(f)));
+      m.filter(e => !own(e).length).forEach(e => related.set(e.id, all));
+    }
+  }
+}
+const flags = e => related.get(e.id) || own(e);
 const flagged = e => $('flag').value ? flags(e).includes($('flag').value) : flags(e).length > 0;
 function visible() {
   const q = $('q').value.toLowerCase();
@@ -85,10 +100,11 @@ function visible() {
 function buttons() { $('cut').disabled = !picked.size; $('move').disabled = !picked.size || !$('to').value.trim() || !['project', 'entry'].includes($('level').value);
   $('cut').textContent = t('cut') + (picked.size ? ` (${picked.size})` : ''); }
 function list() {
+  relate();
   const rows = visible().map(e => {
     const box = el('input', { type: 'checkbox', checked: picked.has(e.id), disabled: !!e.protected, ariaLabel: e.title });
     box.onchange = () => { box.checked ? picked.add(e.id) : picked.delete(e.id); buttons(); };
-    const info = e.protected ? t('protected') + ': ' + t(e.protected) : [state.agents[e.agent], flags(e).join(', '), e.hits.map(h => h.label).join(', ')].filter(Boolean).join(' | ');
+    const info = e.protected ? t('protected') + ': ' + t(e.protected) : [state.agents[e.agent], flags(e).join(', '), related.has(e.id) ? e.family + '-*' : '', e.hits.map(h => h.label).join(', ')].filter(Boolean).join(' | ');
     const open = el('button', { className: 'open' }, el('b', { textContent: e.title }), el('span', { className: 'dim', textContent: info }));
     open.onclick = () => { current = e.id; list(); detail(); };
     return el('div', { className: 'row' + (flagged(e) ? ' flag' : '') + (current === e.id ? ' sel' : '') }, box,
@@ -146,7 +162,7 @@ function side() {
 }
 async function load() {
   state = await api('/api/state');
-  if (!$('profile').options.length) $('profile').append(...Object.entries(state.profiles).map(([k, v]) => el('option', { value: k, textContent: `${k} (${v})` })));
+  if (!$('profile').options.length) $('profile').append(...Object.entries(state.profiles).map(([k, v]) => el('option', { value: k, textContent: `${k} (${v})`, selected: k === state.profile })));
   if (!$('level').options.length) $('level').append(...state.levels.map(k => el('option', { value: k, selected: k === 'entry' })));
   if (!lang) {
     const saved = localStorage.getItem('lang');

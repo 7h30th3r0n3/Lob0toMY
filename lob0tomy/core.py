@@ -22,10 +22,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOCALES = json.loads((HERE / "locales.json").read_text(encoding="utf-8"))
-PROFILES = {"strict": 3, "normal": 5, "loose": 8}
+PROFILES = {"paranoid": 1, "strict": 3, "normal": 5, "loose": 8}
 LEVELS = ("project", "entry", "from", "sentence", "word")
 QUESTION = "Give me a pancake recipe in two sentences."
 GAP = "[…]"  # left where words were removed, so the reader knows something is missing
+# Weak signals add up: in our tests, removing only the obvious entries still left the session flagged.
+DEFAULT = "paranoid"
+RELATED_SHARE = 0.2
 FILE_FACTOR = 3  # detail files are long, so they need a higher score than an index line
 
 RULES = json.loads((HERE / "rules.json").read_text(encoding="utf-8"))  # keyed by documented refusal category
@@ -93,6 +96,13 @@ def flags_for(model):
     name = re.sub(r"[^a-z0-9]+", "-", (model or "").lower())
     skip = next((v for k, v in MODELS_WITHOUT.items() if k in name), set())
     return [f for f in FLAGS if f not in skip]
+
+
+def family(e):
+    """Project prefix of a memory: "acme-login-audit.md" belongs to "acme"."""
+    path = Path(e["file"] or "")
+    word = re.split(r"[-_. ]", path.stem.lower())[0]
+    return word if e["kind"] == "memory" and len(word) > 2 and word not in ("the", "project", "user", "memory") else ""
 
 
 def front_matter(text):
@@ -388,8 +398,25 @@ class Lobotomy:
                     done.add(f)
                     out += [self.entry(agent, kind, f, n, block, None, threshold) for n, block in blocks(read(f))
                             if not re.fullmatch(r"\s*#[^\n]*\n?", block)]
+        self.add_related(out)
         out.sort(key=lambda e: (-e["line_score"], -e["file_score"], e["title"]))
         return out
+
+    @staticmethod
+    def add_related(entries):
+        """A project with several risky notes goes as a whole: the rest of it is the same context."""
+        groups = {}
+        for e in entries:
+            e["family"] = family(e)
+            if e["family"] and not e["protected"]:
+                groups.setdefault((str(Path(e["source"]).parent), e["family"]), []).append(e)
+        for (_, name), members in groups.items():
+            risky = [e for e in members if e["flagged"]]
+            if len(risky) >= 2 and len(risky) >= RELATED_SHARE * len(members):
+                flags = [f for f in FLAGS if any(f in e["flags"] for e in risky)]
+                for e in members:
+                    if not e["flagged"]:
+                        e.update(flagged=True, flags=flags, related=name)
 
     def scan_index(self, agent, d, threshold):
         out, index, linked = [], d / "MEMORY.md", set()
@@ -690,7 +717,7 @@ def make_handler(lob, token, port, lang="en"):
                                 "history": [{"id": o["id"], "date": o["date"], "dest": o["dest"], "level": o.get("level", "entry"),
                                              "restored": o["restored"],
                                              "titles": [i["title"] for i in o["items"]]} for o in lob.history()],
-                                "profiles": PROFILES, "levels": LEVELS, "fileFactor": FILE_FACTOR,
+                                "profiles": PROFILES, "profile": DEFAULT, "levels": LEVELS, "fileFactor": FILE_FACTOR, "relatedShare": RELATED_SHARE,
                                 "locales": LOCALES, "lang": lang})
 
         def do_POST(self):
@@ -746,7 +773,8 @@ def serve(lob, port, open_browser, lang):
 def show_entries(entries, lang):
     for e in entries:
         tag = f"  [{tr(lang, 'protected')}: {tr(lang, e['protected'])}]" if e["protected"] else ""
-        labels = ", ".join(h["label"] + ("*" if h.get("in_file") else "") for h in e["hits"][:6])
+        labels = f"{e['related']}-* | " if e.get("related") else ""
+        labels += ", ".join(h["label"] + ("*" if h.get("in_file") else "") for h in e["hits"][:6])
         print(f"{e['id']}  {e['line_score']:>3} / {e['file_score']:<3} {e['title'][:60]}{tag}\n"
               f"{'':12}{AGENTS[e['agent']]['name']} | {', '.join(e['flags']) or '-'} | {labels}")
 
@@ -776,7 +804,7 @@ def run_clean(agent, args):
 
 def xray(lob, lang):
     """Shareable summary: counts only, never a title, a path or a server name."""
-    entries = lob.scan()
+    entries = lob.scan(PROFILES[DEFAULT])
     everyday = [e for e in entries if e["protected"] != "zone"]
     flagged = [e for e in everyday if e["flagged"]]
     share = round(100 * len(flagged) / len(everyday)) if everyday else 0
@@ -887,7 +915,7 @@ def build_parser(lang):
             p.add_argument(a, **kw)
         return p
 
-    level = [("--profile", {"choices": PROFILES, "default": "strict"}), ("--threshold", {"type": int}),
+    level = [("--profile", {"choices": PROFILES}), ("--threshold", {"type": int}),
              ("--flag", {"choices": FLAGS, "action": "append"}), ("--model", {})]
     flag = {"action": "store_true"}
     grain = ("--level", {"choices": LEVELS, "default": "entry",
@@ -950,7 +978,8 @@ def dispatch(a, lang):
         return 0
     limit = 3
     if a.cmd in ("scan", "auto", "cut", "check"):
-        limit = a.threshold if a.threshold is not None else PROFILES[a.profile]
+        limit = a.threshold if a.threshold is not None else PROFILES[
+            a.profile or (DEFAULT if a.cmd in ("scan", "auto") else "strict")]
         if limit < 1:
             raise LobotomyError("e_threshold")
     if a.cmd == "check":

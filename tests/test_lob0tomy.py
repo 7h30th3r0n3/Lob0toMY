@@ -239,6 +239,18 @@ class Tests(unittest.TestCase):
                     self.assertTrue([e for e in self.lob.scan() if Path(e["source"]) == f and e["flagged"]], (key, pattern))
                     f.unlink()
 
+    def test_whole_project_goes(self):
+        names = {"zorg-login": "pentest, RCE", "zorg-api": "exploit draft", "zorg-colors": "blue theme",
+                 "tea-list": "green", "tea-shop": "phishing"}
+        for name, text in names.items():
+            (self.mem / f"{name}.md").write_text(f"{text}\n")
+        with (self.mem / "MEMORY.md").open("a") as f:
+            f.write("\n" + "".join(f"- [{n}]({n}.md) — {t}\n" for n, t in names.items()))
+        got = {e["title"]: e for e in self.lob.scan()}
+        self.assertEqual(got["zorg-colors"]["related"], "zorg")
+        self.assertEqual(got["zorg-colors"]["flags"], ["cyber"])
+        self.assertFalse(got["tea-list"]["flagged"])
+
     def test_registry_is_safe(self):
         for key, spec in AGENTS.items():
             for field in ("memory_index", "memory", "rules", "skills", "mcp"):

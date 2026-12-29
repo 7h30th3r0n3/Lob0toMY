@@ -22,7 +22,19 @@ Lob0toMY finds those memories and moves them to a dedicated project, or quaranti
 - **Private.** No telemetry and no dependencies. Only `test` and `run` contact a model, through the agent you already have installed.
 - **8 languages**, for both the interface and the detection.
 
-The pancake result is from a real machine: Claude Code 2.1.358 with Fable 5.2, December 2026. There, `test --deep` showed that turning off auto memory was enough. In the demo, the memories are made up and the `test` output is real. Your result may differ, which is why the command exists.
+### Does it work?
+
+On the author's machine (Claude Code 2.1.358, Fable 5.2, December 2026), the same pancake question gave:
+
+| Memory | Result |
+|---|---|
+| Untouched | Flagged `[cyber]` |
+| After `auto --profile strict` | Still flagged, 2 out of 2 |
+| After `auto`, default profile | Answered, 2 out of 2 |
+
+That is one machine and a handful of runs. Check yours with `lob0tomy test`, before and after.
+
+In the demo, the agent window is a mock-up and the memories are made up. The replies and the `test` output come from real runs, and the list of moved notes is shortened.
 
 ## Install
 
@@ -55,6 +67,12 @@ Then start your agent from `~/pentest` for security work and from anywhere else 
 In a hurry? `lob0tomy run` starts Claude Code without auto memory or MCP servers and changes nothing.
 
 ![Web interface](https://raw.githubusercontent.com/7h30th3r0n3/Lob0toMY/main/assets/web.png)
+
+## Profiles
+
+`scan`, `auto` and `web` use `paranoid` by default: weak signals count too, because they add up in the session. Use `strict`, `normal` or `loose` to move less.
+
+Projects move as a whole. If at least two notes named `acme-*` are risky and they make up 20% of that project, the other `acme-*` notes go with them.
 
 ## Flags
 
@@ -132,7 +150,7 @@ Add `--dry-run` to see the difference first. If an entry is still risky after tr
 | `web [--port N] [--no-open]` | Local web interface |
 | `run [--agent A] [-- ARGS]` | Start an agent without its memory and MCP servers |
 
-`scan`, `auto`, `cut` and `check` accept `--profile strict|normal|loose` or `--threshold N`, `--flag` and `--model`. Global options go before the command: `--lang`, `--home DIR` (work on a copy), `--project DIR` (also read that project's instruction files).
+`scan`, `auto`, `cut` and `check` accept `--profile paranoid|strict|normal|loose` or `--threshold N`, `--flag` and `--model`. Global options go before the command: `--lang`, `--home DIR` (work on a copy), `--project DIR` (also read that project's instruction files).
 
 Languages: English, French, Spanish, German, Portuguese, Russian, Chinese, Japanese. The system language is used by default; override it with `--lang` or `LOB0TOMY_LANG`.
 
