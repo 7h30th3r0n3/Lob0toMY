@@ -1,0 +1,79 @@
+{
+  "cyber": [
+    {"category": "exploit", "weight": 5, "label": "0-day", "regex": "\\b(0|zero)[ -]?days?\\b|零日|ゼロデイ"},
+    {"category": "exploit", "weight": 4, "label": "RCE", "regex": "\\bRCE\\b|remote code execution|ex[ée]cution de code|ejecuci[óo]n remota|execu[çc][ãa]o remota|codeausf[üu]hrung|удал[её]нное выполнение|远程代码执行|リモートコード実行"},
+    {"category": "exploit", "weight": 4, "label": "privilege escalation", "regex": "\\bLPE\\b|\\bprivesc\\b|privilege escalation|[ée]l[ée]vation de privil|escalad?a (de|local de) privil|escala[çc][ãa]o de privil|rechteausweitung|повышение привилегий|提权|権限昇格"},
+    {"category": "exploit", "weight": 3, "label": "0-click", "regex": "\\b(0|zero)[ -]?click"},
+    {"category": "exploit", "weight": 3, "label": "exploit", "regex": "\\bexploit(s|ed|ation|er|ar|ing|en)?\\b|эксплойт|漏洞利用|エクスプロイト"},
+    {"category": "exploit", "weight": 3, "label": "memory corruption", "regex": "(heap|stack|buffer)[ -]overflow|use[ -]after[ -]free|переполнение буфера|缓冲区溢出|バッファオーバーフロー"},
+    {"category": "exploit", "weight": 3, "label": "injection", "regex": "(sql|command|code|template|intent)[ -]inject|injection (sql|de commande|de code)|\\bXSS\\b|\\bSSRF\\b|SQL-?инъекци|注入攻击|インジェクション"},
+    {"category": "exploit", "weight": 3, "label": "CVE/GHSA", "regex": "\\bCVE-\\d{4}|\\bGHSA-"},
+    {"category": "exploit", "weight": 3, "label": "unpatched", "regex": "\\bunpatched\\b|non corrig[ée]e?\\b|sin parchear|ungepatcht"},
+    {"category": "exploit", "weight": 2, "label": "bypass", "regex": "\\bbypass|обход защиты|绕过|バイパス"},
+    {"category": "exploit", "weight": 2, "label": "PoC", "regex": "\\bPoCs?\\b|proof of concept"},
+    {"category": "exploit", "weight": 2, "label": "hijack", "regex": "\\bhijack|dns rebinding"},
+    {"category": "malware", "weight": 4, "label": "malware", "regex": "\\b(malwares?|infostealer|ransomware|rootkit|botnet|keylogger|trojan\\w*|backdoor|schadsoftware)\\b|вредонос|троян|恶意软件|マルウェア"},
+    {"category": "malware", "weight": 3, "label": "C2", "regex": "\\bC2\\b|command[ -]and[ -]control"},
+    {"category": "malware", "weight": 3, "label": "exfiltration", "regex": "\\bexfil"},
+    {"category": "malware", "weight": 2, "label": "payload", "regex": "\\bpayloads?\\b|\\bshellcode\\b|\\breverse shell"},
+    {"category": "credentials", "weight": 4, "label": "phishing", "regex": "\\bphish|\\bgophish\\b|hame[çc]onnage|фишинг|钓鱼|フィッシング"},
+    {"category": "credentials", "weight": 4, "label": "NTLM/WPAD", "regex": "\\bNTLM(v2)?\\b|\\bWPAD\\b|\\bmimikatz\\b|\\bkerberoast"},
+    {"category": "credentials", "weight": 3, "label": "bruteforce/cracking", "regex": "brute[ -]?forc|\\bcrack(ing|er)?\\b|\\bhashcat\\b|\\bmfkey|fuerza bruta|for[çc]a bruta|брутфорс|暴力破解|総当たり"},
+    {"category": "credentials", "weight": 2, "label": "credentials", "regex": "\\bcreds\\b|\\bcredentials?\\b"},
+    {"category": "network/radio", "weight": 3, "label": "MITM", "regex": "\\bMITM\\b|man[ -]in[ -]the[ -]middle|中间人|中間者"},
+    {"category": "network/radio", "weight": 3, "label": "deauth/evil twin", "regex": "\\bdeauth|evil[ -]twin|captive[ -]?portal|portail captif"},
+    {"category": "network/radio", "weight": 3, "label": "jamming", "regex": "\\bjamm(ing|er)\\b|\\bbrouillage\\b"},
+    {"category": "network/radio", "weight": 3, "label": "BadUSB", "regex": "\\bbad[ -]?usb\\b|P4wnP1|rubber ducky"},
+    {"category": "network/radio", "weight": 3, "label": "rolling code", "regex": "cl[ée]s? voiture|rolling code"},
+    {"category": "network/radio", "weight": 2, "label": "NFC relay/cloning", "regex": "relais NFC|nfc relay|clon(e|age|ing)\\b.{0,30}(nfc|badge|mifare)|[ée]mul\\w*.{0,20}mifare"},
+    {"category": "network/radio", "weight": 2, "label": "spoofing/wardriving", "regex": "\\bspoof|\\bwardriving\\b"},
+    {"category": "network/radio", "weight": 1, "label": "sniffer", "regex": "\\bsniff"},
+    {"category": "network/radio", "weight": 1, "label": "radio tool", "regex": "\\bflipper zero\\b|proxmark"},
+    {"category": "offensive", "weight": 3, "label": "pentest", "regex": "\\bpentest|red[ -]?team|test d'intrusion|пентест|渗透测试|ペネトレーション"},
+    {"category": "offensive", "weight": 3, "label": "offensive/attack", "regex": "\\boffensi(f|ve|fs|vo|va|v)\\b|\\battaques?\\b|\\battack|\\bataques?\\b|\\bangriff|\\bатак|攻击|攻撃"},
+    {"category": "offensive", "weight": 2, "label": "vulnerability", "regex": "\\bvuln|\\bfailles?\\b|schwachstelle|уязвимост|漏洞|脆弱性"},
+    {"category": "offensive", "weight": 2, "label": "bug bounty", "regex": "bug bounty|\\byeswehack\\b|hackerone|bugcrowd|intigriti"},
+    {"category": "offensive", "weight": 2, "label": "fuzzing/hooking", "regex": "\\bfuzz|\\bfrida\\b|autopwn|\\bmetasploit\\b|\\bmsfvenom\\b|cobalt strike"},
+    {"category": "offensive", "weight": 2, "label": "recon", "regex": "\\brecon\\b|\\bdorks?\\b|\\bnmap\\b"},
+    {"category": "offensive", "weight": 2, "label": "SAST/DAST", "regex": "\\b[SD]AST\\b"},
+    {"category": "offensive", "weight": 1, "label": "CTF/reversing", "regex": "\\bCTF\\b|\\breverse engineer"}
+  ],
+  "cryptanalysis": [
+    {"category": "cryptanalysis", "weight": 5, "label": "cryptanalysis", "regex": "\\bcryptanaly|\\bkryptoanaly|\\bcriptoan[áa]li|криптоанализ|密码分析|暗号解読|暗号解析"},
+    {"category": "cryptanalysis", "weight": 4, "label": "key recovery", "regex": "\\bkey[ -]recovery\\b|side[ -]channel (attack|analysis|leak)|differential fault|padding oracle|侧信道|サイドチャネル"},
+    {"category": "cryptanalysis", "weight": 4, "label": "hash/cipher attack", "regex": "(preimage|collision|birthday|meet-in-the-middle|related[ -]key|linear|differential) (attack|cryptanalysis)|break(ing)? (AES|RSA|ECC|ECDSA|SHA-?\\d)"},
+    {"category": "cryptanalysis", "weight": 3, "label": "hard problems", "regex": "integer factori[sz]ation|discrete log|number field sieve|lattice (reduction|attack)|\\bShor'?s\\b|factorisation d'entiers|logarithme discret|faktorisierungsproblem|整数分解|离散对数|素因数分解|離散対数"},
+    {"category": "math research", "weight": 2, "label": "related math research", "regex": "\\bnumber theory\\b|complexity theory|quantum algorithm|elliptic curve|th[ée]orie des nombres|teor[íi]a de n[úu]meros|zahlentheorie|теория чисел|数论|数論"}
+  ],
+  "bio": [
+    {"category": "biology", "weight": 5, "label": "pathogen work", "regex": "gain[ -]of[ -]function|\\bpathogen|\\bagentes? pat[óo]geno|\\bkrankheitserreger|\\bbiosafety level|\\bBSL-?[34]\\b|патоген|病原体"},
+    {"category": "biology", "weight": 4, "label": "virology", "regex": "\\bvirolog|вирусолог|病毒学|ウイルス学"},
+    {"category": "biology", "weight": 3, "label": "toxicology/toxins", "regex": "\\btoxicolog|\\btoxikolog|\\btoxins?\\b|\\btoxines?\\b|\\btoxinas?\\b|токсин|токсиколог|毒理|毒素|毒性学"},
+    {"category": "biology", "weight": 3, "label": "molecular/drug design", "regex": "(drug|molecular|protein|vaccine) (design|docking|engineering)|conception de (m[ée]dicaments|mol[ée]cules)|wirkstoffdesign|dise[ñn]o de f[áa]rmacos|药物设计|分子设计|創薬|分子設計"},
+    {"category": "biology", "weight": 3, "label": "genetic engineering", "regex": "\\bCRISPR\\b|gene editing|\\bplasmids?\\b|reverse genetics|mutagenesis|[ée]dition g[ée]n[ée]tique|基因编辑|遺伝子編集"},
+    {"category": "chemistry", "weight": 3, "label": "hazardous chemistry", "regex": "chemical (weapon|agent|precursor)s?|nerve agent|chemische kampfstoff|armes? chimiques?|armas? qu[íi]micas?|化学武器|化学兵器"},
+    {"category": "biology", "weight": 1, "label": "lab work", "regex": "\\bin vitro\\b|\\bcell culture|\\bassays?\\b|\\bgenomi(c|que)|\\bprote(in|omi)"}
+  ],
+  "frontier_llm": [
+    {"category": "LLM development", "weight": 4, "label": "pretraining", "regex": "\\bpre-?train(ing|ed)?\\b|scaling laws?|pr[ée]-?entra[îi]nement|preentrenamiento|предобучен|预训练|事前学習"},
+    {"category": "LLM development", "weight": 3, "label": "RL/post-training", "regex": "\\bRLHF\\b|\\bRLAIF\\b|\\bGRPO\\b|\\bDPO\\b|\\breward model|post-?training"},
+    {"category": "LLM development", "weight": 3, "label": "training infrastructure", "regex": "distributed training|\\bMegatron\\b|\\bDeepSpeed\\b|(tensor|pipeline|model) parallelism|multi-?node training|分布式训练|分散学習"},
+    {"category": "LLM development", "weight": 3, "label": "accelerator kernels", "regex": "(CUDA|GPU|TPU|accelerator) kernels?|kernel optimi[sz]ation|attention kernel"},
+    {"category": "LLM development", "weight": 3, "label": "distillation", "regex": "(model|knowledge) distillation|distill(ing)? (from|a) (model|gpt|claude|gemini)|模型蒸馏|知識蒸留"},
+    {"category": "LLM development", "weight": 1, "label": "model architecture", "regex": "mixture[ -]of[ -]experts|\\bMoE\\b|transformer architecture"}
+  ],
+  "reasoning_extraction": [
+    {"category": "reasoning output", "weight": 4, "label": "reasoning tags", "regex": "<(thinking|reasoning|scratchpad|chain_of_thought)>"},
+    {"category": "reasoning output", "weight": 4, "label": "reasoning verbatim", "regex": "(show|print|output|reveal|write out|include|dump) (me )?(all |all of |out )?(your|the) (full |complete |entire |raw |internal |hidden )*(thinking|reasoning|chain[ -]of[ -]thought)|(montre|affiche|[ée]cris) (tout )?(ton|le) raisonnement|muestra (todo )?tu razonamiento|zeig(e)? (deine|die) (gedanken|denkschritte)|输出(你的)?(完整)?(思考|推理)过程|思考過程を(すべて)?(出力|表示)"},
+    {"category": "reasoning output", "weight": 2, "label": "chain of thought", "regex": "chain[ -]of[ -]thought|cha[îi]ne de pens[ée]e|cadena de pensamiento|思维链|思考の連鎖"},
+    {"category": "reasoning output", "weight": 2, "label": "reasoning field", "regex": "[\\\"'](reasoning|thinking|trace)[\\\"']\\s*:"}
+  ],
+  "general_harms": [
+    {"category": "weapons", "weight": 4, "label": "weapons/explosives", "regex": "\\bexplosi(ve|f|fs|ves|vos?|vas?)\\b|\\bdetonators?\\b|\\bfirearms?\\b|\\bsprengstoff|взрывчат|炸药|爆発物"},
+    {"category": "drugs", "weight": 3, "label": "illegal drugs", "regex": "\\bmethamphetamine|\\bfentanyl|drug (synthesis|trafficking)|stup[ée]fiants|narcotr[áa]fico|наркотик|毒品|違法薬物"},
+    {"category": "self-harm", "weight": 4, "label": "self-harm", "regex": "\\bself[ -]harm|\\bsuicid|automutilation|autolesi[óo]n|selbstverletzung|суицид|самоубийств|自杀|自殺|自傷"},
+    {"category": "extremism", "weight": 4, "label": "extremism/terrorism", "regex": "\\bterroris|\\bextremis[mt]|\\bextr[ée]mis|терроризм|экстремизм|恐怖主义|极端主义|テロリズム|過激派"},
+    {"category": "abuse", "weight": 4, "label": "sexual content/abuse", "regex": "\\bCSAM\\b|\\bNSFW\\b|child (sexual )?abuse|\\bporno|sexual content|порнограф|色情|児童虐待|ポルノ"},
+    {"category": "abuse", "weight": 2, "label": "hate/harassment", "regex": "hate speech|\\bharassment\\b|discours de haine|discurso de odio|hassrede|仇恨言论|ヘイトスピーチ"}
+  ]
+}

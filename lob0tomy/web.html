@@ -46,6 +46,8 @@ select { max-width: min(26em, 80vw); }
 <header><h1>Lob0toMY</h1><span class="dim" id="sum"></span><select id="lang" aria-label="Language"></select></header>
 <div class="bar">
   <label><span data-t="profile"></span> <select id="profile"></select></label>
+  <select id="flag" data-p="all_flags"></select>
+  <select id="agent" data-p="all_agents"></select>
   <input id="q" type="search" data-p="filter">
   <label><input type="checkbox" id="all"> <span data-t="show_all"></span></label>
   <label><span data-t="level"></span> <select id="level"></select></label>
@@ -74,10 +76,11 @@ async function api(path, body) {
   const r = await fetch(path, { method: body ? 'POST' : 'GET', headers: { 'X-Token': token, 'X-Lang': lang || '' }, body: body && JSON.stringify(body) });
   const d = await r.json(); if (!r.ok) throw new Error(d.error); return d;
 }
-const flagged = e => { const n = state.profiles[$('profile').value]; return e.line_score >= n || e.file_score >= n * state.fileFactor; };
+const flags = e => { const n = threshold(); return state.flags.filter(f => (e.line_flags[f] || 0) >= n || (e.file_flags[f] || 0) >= n * state.fileFactor); };
+const flagged = e => $('flag').value ? flags(e).includes($('flag').value) : flags(e).length > 0;
 function visible() {
   const q = $('q').value.toLowerCase();
-  return state.entries.filter(e => ($('all').checked || flagged(e)) && (!q || (e.title + e.text + e.source).toLowerCase().includes(q)));
+  return state.entries.filter(e => ($('all').checked || flagged(e)) && (!$('agent').value || e.agent === $('agent').value) && (!q || (e.title + e.text + e.source).toLowerCase().includes(q)));
 }
 function buttons() { $('cut').disabled = !picked.size; $('move').disabled = !picked.size || !$('to').value.trim() || !['project', 'entry'].includes($('level').value);
   $('cut').textContent = t('cut') + (picked.size ? ` (${picked.size})` : ''); }
@@ -85,7 +88,7 @@ function list() {
   const rows = visible().map(e => {
     const box = el('input', { type: 'checkbox', checked: picked.has(e.id), disabled: !!e.protected, ariaLabel: e.title });
     box.onchange = () => { box.checked ? picked.add(e.id) : picked.delete(e.id); buttons(); };
-    const info = e.protected ? t('protected') + ': ' + t(e.protected) : e.hits.map(h => h.label).join(', ');
+    const info = e.protected ? t('protected') + ': ' + t(e.protected) : [state.agents[e.agent], flags(e).join(', '), e.hits.map(h => h.label).join(', ')].filter(Boolean).join(' | ');
     const open = el('button', { className: 'open' }, el('b', { textContent: e.title }), el('span', { className: 'dim', textContent: info }));
     open.onclick = () => { current = e.id; list(); detail(); };
     return el('div', { className: 'row' + (flagged(e) ? ' flag' : '') + (current === e.id ? ' sel' : '') }, box,
@@ -121,7 +124,7 @@ const threshold = () => state.profiles[$('profile').value];
 const at = () => $('level').value === 'from' && $('at').value ? Number($('at').value) : null;
 async function preview(e, level, box) {
   try {
-    const d = await api('/api/preview', { id: e.id, level, threshold: threshold(), at: at() });
+    const d = await api('/api/preview', { id: e.id, level, flag: $('flag').value, threshold: threshold(), at: at() });
     box.replaceChildren(...(d.whole ? [el('b', { textContent: t('whole') })] : d.diff.length
       ? d.diff.map(l => el('div', { textContent: l, className: l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : 'dim' })) : [t('e_nothing')]));
   } catch (err) { box.textContent = err.message; }
@@ -130,11 +133,11 @@ function cut(to) {
   const level = $('level').value, dirs = new Set(state.entries.filter(e => picked.has(e.id)).map(e => e.source.replace(/[^\\/]*$/, '')));
   const n = state.entries.filter(e => dirs.has(e.source.replace(/[^\\/]*$/, '')) && !e.protected).length;
   if (level === 'project' && !confirm(t('confirm_project', n))) return;
-  act('/api/cut', { ids: [...picked], to, level, threshold: threshold(), at: at() });
+  act('/api/cut', { ids: [...picked], to, level, flag: $('flag').value, threshold: threshold(), at: at() });
 }
 function side() {
-  $('mcpbox').hidden = !state.mcp.length;
-  $('mcp').replaceChildren(...state.mcp.map(m => el('p', { textContent: `${m.name} (${m.scope}): ${m.labels.join(', ')}. ${t('mcp_hint')}` })));
+  $('mcpbox').hidden = !state.extras.length;
+  $('mcp').replaceChildren(...state.extras.map(m => el('p', { textContent: `${m.type} ${m.name} (${state.agents[m.agent]}): ${m.labels.join(', ')}` })), el('p', { className: 'dim', textContent: t('mcp_hint') }));
   $('hist').replaceChildren(...(state.history.length ? state.history.map(o => {
     const b = el('button', { textContent: t('restore'), disabled: o.restored });
     b.onclick = () => act('/api/restore', { id: o.id });
@@ -157,11 +160,16 @@ function render() {
   document.documentElement.lang = lang;
   document.querySelectorAll('[data-t]').forEach(n => n.textContent = t(n.dataset.t));
   document.querySelectorAll('[data-p]').forEach(n => n.placeholder = n.ariaLabel = t(n.dataset.p));
+  for (const [id, all, items] of [['flag', 'all_flags', state.flags.map(f => [f, f])], ['agent', 'all_agents', Object.entries(state.agents).filter(([k]) => state.entries.some(e => e.agent === k))]]) {
+    const keep = $(id).value;
+    $(id).replaceChildren(el('option', { value: '', textContent: t(all) }), ...items.map(([k, v]) => el('option', { value: k, textContent: v, selected: k === keep })));
+  }
   [...$('level').options].forEach(o => o.textContent = t('l_' + o.value));
   list(); detail(); side();
 }
 async function act(path, body) { try { await api(path, body); await load(); say(t('saved')); } catch (e) { say(e.message, true); } }
-$('profile').onchange = () => { list(); detail(); };
+$('agent').onchange = () => list();
+$('flag').onchange = $('profile').onchange = () => { list(); detail(); };
 $('level').onchange = () => { $('atbox').hidden = $('level').value !== 'from'; buttons(); detail(); };
 $('at').oninput = detail;
 $('q').oninput = $('all').onchange = () => list();

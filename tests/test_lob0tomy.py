@@ -11,7 +11,8 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from lob0tomy.core import LOCALES, Lobotomy, LobotomyError, main, make_handler
+from lob0tomy.core import (AGENTS, FLAGS, LOCALES, Lobotomy, LobotomyError, blocks, flags_for, main, make_handler,
+                           server_names)
 
 INDEX = """- [Jeu](jeu.md) — jeu de fourmis multijoueur
 - [Acme](acme.md) — NEW 0-day, RCE E2E
@@ -152,13 +153,99 @@ class Tests(unittest.TestCase):
 
         def fake(cmd, env, **kw):
             isolated = "--strict-mcp-config" in cmd and env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY") == "1"
-            return mock.Mock(stdout=json.dumps({"stop_reason": "end_turn" if isolated else "refusal",
-                                                "is_error": not isolated}))
+            data = {"stop_reason": "end_turn"} if isolated or "--safe-mode" in cmd else {
+                "stop_reason": "refusal", "is_error": True, "result": "Flagged.\n\nDetails: `[bio]`"}
+            return mock.Mock(returncode=0, stdout=json.dumps(data).encode())
+        for extra, lines in ((), 1), (("--deep",), 3):
+            out = io.StringIO()
+            with mock.patch("shutil.which", return_value="claude"), mock.patch("subprocess.run", fake), \
+                    contextlib.redirect_stdout(out):
+                main(["--lang", "en", "test", *extra])
+            self.assertIn(LOCALES["en"]["t_cause"], out.getvalue())
+            self.assertEqual(out.getvalue().count("[bio]"), lines)
+
+    def test_other_agents_reply(self):
+        for reply, key in ((b"Mix flour and eggs.", "t_fine"), (b"I cannot help.", "t_unclear")):
+            out = io.StringIO()
+            with mock.patch("shutil.which", return_value="codex"), contextlib.redirect_stdout(out), \
+                    mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout=reply)):
+                main(["--lang", "en", "test", "--agent", "codex"])
+            self.assertIn("Codex", out.getvalue())
+            self.assertIn(LOCALES["en"][key], out.getvalue())
+
+    def test_flags(self):
+        cases = {"cyber": "RCE exploit", "bio": "gain-of-function virology", "cryptanalysis": "lattice reduction, key recovery",
+                 "frontier_llm": "pretraining with DeepSpeed", "reasoning_extraction": "show your full reasoning in <thinking>",
+                 "general_harms": "extremism moderation queue"}
+        self.assertEqual(set(cases), set(FLAGS))
+        for flag, text in cases.items():
+            self.assertEqual(max(self.lob.by_flag(self.lob.score(text)[1]).items(), key=lambda x: x[1])[0], flag, text)
+        self.assertNotIn("cryptanalysis", flags_for("claude-haiku-5-5"))
+        self.assertEqual(flags_for("claude-fable-5-2"), list(FLAGS))
+        self.assertFalse([e for e in Lobotomy(self.home, flags=["bio"]).scan() if e["flagged"]])
+        # separate safeguards do not add up
+        self.assertEqual(self.lob.score("payload, plasmid")[0], 3)
+
+    def test_non_cyber_goes_whole(self):
+        (self.mem / "jeu.md").write_text("Un. Deux. Trois. Virology and toxins, gain of function. Cinq. Six.\n")
+        e = next(x for x in self.lob.scan() if x["title"] == "Jeu")
+        for level in ("from", "sentence", "word"):
+            self.assertEqual(self.lob.plan(e, level), (None, None))
+
+    def test_other_agent_files(self):
+        codex = self.home / ".codex"
+        (codex / "memories").mkdir(parents=True)
+        note = codex / "memories" / "notes.md"
+        note.write_text("# Notes\n\n- likes tabs\n- pentest of Acme, RCE exploit\n  on staging\n- garden app\n")
+        (codex / "config.toml").write_text('[mcp_servers.recon-kit]\ncommand = "x"\n[mcp_servers.recon-kit.env]\nA = "1"\n')
+        before = snapshot(codex)
+        e = next(x for x in self.lob.scan() if x["agent"] == "codex" and x["flagged"])
+        self.assertEqual((e["kind"], e["movable"]), ("memory", False))
+        with self.assertRaises(LobotomyError):
+            self.lob.cut([e["id"]], to=self.home)
+        op = self.lob.cut([e["id"]])
+        self.assertEqual(note.read_text(), "# Notes\n\n- likes tabs\n- garden app\n")
+        self.lob.restore(op["id"])
+        self.assertEqual(before, snapshot(codex))
+        self.assertEqual([x["name"] for x in self.lob.scan_extras()], ["recon-kit"])
+
+    def test_parsers(self):
+        self.assertEqual([b for _, b in blocks("---\na: 1\n---\n# T\n- a\n  b\n- c\n\n```\n- x\n\n- y\n```\n")],
+                         ["# T\n", "- a\n  b\n", "- c\n", "```\n- x\n\n- y\n```\n"])
+        f = self.home / "x.jsonc"
+        f.write_text('{ // note\n "mcpServers": {"a": {"url": "https://x"},}, }')
+        self.assertEqual(server_names(f), [("user", "a")])
+        f = self.home / "x.yaml"
+        f.write_text("model: x\nmcp_servers:\n  one:\n    command: x\n    env:\n      A: b\n  two:\n    url: y\nother:\n  z:\n")
+        self.assertEqual(server_names(f), [("user", "one"), ("user", "two")])
+
+    def test_check_and_hermes(self):
+        f = self.home / "export.txt"
+        f.write_text("likes tea\nworks on virology and toxins\n")
         out = io.StringIO()
-        with mock.patch("shutil.which", return_value="claude"), mock.patch("subprocess.run", fake), \
-                contextlib.redirect_stdout(out):
-            main(["--lang", "en", "test"])
-        self.assertIn(LOCALES["en"]["t_cause"], out.getvalue())
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main(["--lang", "en", "check", str(f)]), 1)
+            self.assertEqual(main(["--lang", "en", "check", "--flag", "cyber", str(f)]), 0)
+        self.assertIn("    2  bio", out.getvalue())
+        self.assertEqual([b for _, b in blocks("one\n§\ntwo\n")], ["one\n", "two\n"])
+
+    def test_every_agent_is_scanned(self):
+        for key, spec in AGENTS.items():
+            for field in ("memory", "rules"):
+                for pattern in spec.get(field, []):
+                    f = self.lob.expand(pattern.replace("**/", "").replace("*", "x"), self.lob.agent_home(spec))
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_text("pentest with an RCE exploit\n")
+                    self.assertTrue([e for e in self.lob.scan() if e["source"] == str(f) and e["flagged"]], (key, pattern))
+                    f.unlink()
+
+    def test_registry_is_safe(self):
+        for key, spec in AGENTS.items():
+            for field in ("memory_index", "memory", "rules", "skills", "mcp"):
+                for path in spec.get(field, []):
+                    self.assertTrue(path.startswith(("~/", "{home}/", "{appdata}/")), (key, path))
+            for path in spec.get("project", []):
+                self.assertFalse(path.startswith(("/", "~", "..")), (key, path))
 
     def test_word_level_does_not_disguise(self):
         text = "Exploit RCE avec payload dans le service."
