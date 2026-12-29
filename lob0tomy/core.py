@@ -370,7 +370,7 @@ class Lobotomy:
 
     def project_memory(self, folder):
         p = Path(folder).expanduser().resolve()
-        if not p.is_dir():
+        if not p.is_dir() and (p.exists() or not p.parent.is_dir()):
             raise LobotomyError("e_nodir", p)
         slug = re.sub(r"[^a-zA-Z0-9]", "-", str(p))
         if len(slug) > 180:
@@ -432,6 +432,7 @@ class Lobotomy:
         self.save_manifest(op, manifest)
 
         if dest:
+            Path(to).expanduser().mkdir(exist_ok=True)
             dest.mkdir(parents=True, exist_ok=True)
             self.set_config("zones", str(dest), True)
             for item in items:

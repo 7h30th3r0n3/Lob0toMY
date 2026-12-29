@@ -30,7 +30,7 @@ pipx install git+https://github.com/7h30th3r0n3/Lob0toMY
 lob0tomy                                # bilan partageable, que des chiffres
 lob0tomy test                           # ton contexte est-il en cause ?
 lob0tomy auto --to ~/pentest --dry-run  # aperçu
-lob0tomy auto --to ~/pentest            # déplacer (crée d'abord le dossier)
+lob0tomy auto --to ~/pentest            # déplacer
 lob0tomy restore <id>                   # annuler
 lob0tomy web                            # interface web locale
 ```

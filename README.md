@@ -4,9 +4,9 @@
 
 **Your AI agent flagged a pancake recipe. The reason was in its memory.**
 
-[Français](README.fr.md) · [中文](README.zh-CN.md)
+[Français](https://github.com/7h30th3r0n3/Lob0toMY/blob/main/README.fr.md) · [中文](https://github.com/7h30th3r0n3/Lob0toMY/blob/main/README.zh-CN.md)
 
-![Lob0toMY demo](assets/demo.gif)
+![Lob0toMY demo](https://raw.githubusercontent.com/7h30th3r0n3/Lob0toMY/main/assets/demo.gif)
 
 </div>
 
@@ -43,7 +43,7 @@ Python 3.9+ on Linux, macOS or Windows.
 lob0tomy                               # summary you can share: counts only
 lob0tomy test                          # is your context the cause?
 lob0tomy auto --to ~/pentest --dry-run # preview
-lob0tomy auto --to ~/pentest           # move security memories to ~/pentest (create the folder first)
+lob0tomy auto --to ~/pentest           # move security memories to ~/pentest
 lob0tomy restore <operation>           # undo
 lob0tomy web                           # the same in your browser
 ```
@@ -52,7 +52,7 @@ Then start your agent from `~/pentest` for security work and from anywhere else 
 
 In a hurry? `lob0tomy run` starts Claude Code without auto memory or MCP servers and changes nothing.
 
-![Web interface](assets/web.png)
+![Web interface](https://raw.githubusercontent.com/7h30th3r0n3/Lob0toMY/main/assets/web.png)
 
 ## How much to remove
 
@@ -124,7 +124,7 @@ Quarantined entries and backups stay in `~/.lob0tomy`, readable only by you on L
 
 ## Contributing
 
-Detection rules live in [`core.py`](lob0tomy/core.py) and translations in [`locales.json`](lob0tomy/locales.json). New languages, new agents and corrections from native speakers are welcome. Use made-up examples, never real notes.
+Detection rules live in [`core.py`](https://github.com/7h30th3r0n3/Lob0toMY/blob/main/lob0tomy/core.py) and translations in [`locales.json`](https://github.com/7h30th3r0n3/Lob0toMY/blob/main/lob0tomy/locales.json). New languages, new agents and corrections from native speakers are welcome. Use made-up examples, never real notes.
 
 ```
 python3 -m unittest discover tests
@@ -132,4 +132,4 @@ python3 -m unittest discover tests
 
 ## License
 
-[MIT](LICENSE). Independent project, not affiliated with or endorsed by Anthropic or any other vendor.
+[MIT](https://github.com/7h30th3r0n3/Lob0toMY/blob/main/LICENSE). Independent project, not affiliated with or endorsed by Anthropic or any other vendor.

@@ -8,6 +8,20 @@ version = "0.1.0"
 description = "Keep security-work context out of your AI agent's everyday memory"
 readme = "README.md"
 requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "7h30th3r0n3"}]
+keywords = ["claude-code", "ai-agents", "memory", "security", "pentest", "false-positives"]
+classifiers = [
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+
+[project.urls]
+Homepage = "https://github.com/7h30th3r0n3/Lob0toMY"
+Issues = "https://github.com/7h30th3r0n3/Lob0toMY/issues"
 
 [project.scripts]
 lob0tomy = "lob0tomy.core:main"

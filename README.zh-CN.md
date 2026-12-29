@@ -30,7 +30,7 @@ pipx install git+https://github.com/7h30th3r0n3/Lob0toMY
 lob0tomy                                # 可分享的摘要，仅含数字
 lob0tomy test                           # 原因是你的上下文吗？
 lob0tomy auto --to ~/pentest --dry-run  # 预览
-lob0tomy auto --to ~/pentest            # 移动（请先创建文件夹）
+lob0tomy auto --to ~/pentest            # 移动
 lob0tomy restore <id>                   # 撤销
 lob0tomy web                            # 本地网页界面
 ```

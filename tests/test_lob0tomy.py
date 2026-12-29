@@ -88,8 +88,10 @@ class Tests(unittest.TestCase):
     def test_move_and_back(self):
         before = snapshot(self.mem)
         proj = self.home / "projets.été"
-        proj.mkdir()
+        with self.assertRaises(LobotomyError):
+            self.lob.cut(self.ids("Acme"), to=proj / "absent" / "x")
         op = self.lob.cut(self.ids("Acme", "orphan"), to=proj)
+        self.assertTrue(proj.is_dir())
         dest = Path(op["dest"])
         self.assertTrue(dest.parent.name.endswith("projets--t-"))
         self.assertIn("acme.md", (dest / "MEMORY.md").read_text())
