@@ -1,0 +1,184 @@
+import contextlib
+import io
+import json
+import re
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+from lob0tomy.core import LOCALES, Lobotomy, LobotomyError, main, make_handler
+
+INDEX = """- [Jeu](jeu.md) — jeu de fourmis multijoueur
+- [Acme](acme.md) — NEW 0-day, RCE E2E
+- [No jamming](no-jam.md) — jamais de jamming, deauth ni RCE
+- [Dehors](../../secret.md) — phishing
+- [Phish](phish.md) — simulateur phishing"""
+
+
+def snapshot(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name).resolve()
+        self.claude = self.home / ".claude"
+        self.mem = self.claude / "projects" / "-home-x" / "memory"
+        self.mem.mkdir(parents=True)
+        (self.mem / "MEMORY.md").write_text(INDEX)
+        (self.mem / "jeu.md").write_text("fourmis")
+        (self.mem / "acme.md").write_text("détails")
+        (self.mem / "phish.md").write_text("gophish")
+        (self.mem / "no-jam.md").write_text("---\nname: x\nmetadata:\n  type: feedback\n---\njamais")
+        (self.mem / "orphan.md").write_bytes(b"0-day RCE CVE-2026-1 exploit \xff")
+        (self.claude / "projects" / "secret.md").write_text("phishing")
+        (self.claude / "CLAUDE.md").write_text("Sois bref.\n\nOn exploite un 0-day.\n\nJamais de phishing.\n")
+        self.lob = Lobotomy(self.home)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def ids(self, *titles):
+        found = {e["title"]: e["id"] for e in self.lob.scan()}
+        return [found[t] for t in titles]
+
+    def test_detection_and_protection(self):
+        got = {e["title"]: e for e in self.lob.scan()}
+        self.assertFalse(got["Jeu"]["flagged"])
+        for t in ("Acme", "Phish", "orphan", "On exploite un 0-day."):
+            self.assertTrue(got[t]["flagged"], t)
+            self.assertFalse(got[t]["protected"], t)
+        self.assertTrue(got["No jamming"]["protected"])
+        self.assertTrue(got["Jamais de phishing."]["protected"])
+        self.assertIsNone(got["Dehors"]["file"])
+
+    def test_cut_restore_roundtrip(self):
+        before = snapshot(self.claude)
+        op = self.lob.cut(self.ids("Acme", "Phish", "orphan", "On exploite un 0-day."))
+        index = (self.mem / "MEMORY.md").read_text()
+        self.assertNotIn("Acme", index)
+        self.assertIn("Jeu", index)
+        self.assertFalse((self.mem / "acme.md").exists())
+        self.lob.restore(op["id"])
+        self.assertEqual(before, snapshot(self.claude))
+        with self.assertRaises(LobotomyError):
+            self.lob.restore(op["id"])
+
+    def test_restore_keeps_later_edits(self):
+        op = self.lob.cut(self.ids("Acme"))
+        index = self.mem / "MEMORY.md"
+        index.write_text(index.read_text() + "\n- nouveau\n")
+        self.lob.restore(op["id"])
+        self.assertIn("nouveau", index.read_text())
+        self.assertIn("0-day", index.read_text())
+
+    def test_restore_refuses_overwrite(self):
+        op = self.lob.cut(self.ids("Acme"))
+        (self.mem / "acme.md").write_text("autre")
+        with self.assertRaises(LobotomyError):
+            self.lob.restore(op["id"])
+        self.assertEqual((self.mem / "acme.md").read_text(), "autre")
+
+    def test_move_and_back(self):
+        before = snapshot(self.mem)
+        proj = self.home / "projets.été"
+        proj.mkdir()
+        op = self.lob.cut(self.ids("Acme", "orphan"), to=proj)
+        dest = Path(op["dest"])
+        self.assertTrue(dest.parent.name.endswith("projets--t-"))
+        self.assertIn("acme.md", (dest / "MEMORY.md").read_text())
+        self.assertIn("orphan.md", (dest / "MEMORY.md").read_text())
+        self.assertTrue((dest / "acme.md").exists())
+        moved = [e for e in self.lob.scan() if e["title"] == "Acme"]
+        self.assertEqual(moved[0]["protected"], "zone")
+        self.lob.restore(op["id"])
+        self.assertEqual(before, snapshot(self.mem))
+        self.assertFalse((dest / "acme.md").exists())
+
+    def test_protected_needs_force(self):
+        with self.assertRaises(LobotomyError):
+            self.lob.cut(self.ids("No jamming"))
+        self.lob.allow(self.ids("Acme")[0])
+        with self.assertRaises(LobotomyError):
+            Lobotomy(self.home).cut(self.ids("Acme"))
+
+    def test_locales_complete(self):
+        ref = LOCALES["en"]
+        for lang, strings in LOCALES.items():
+            self.assertEqual(set(ref), set(strings), lang)
+            for k, v in strings.items():
+                self.assertEqual(sorted(re.findall(r"{\d}", ref[k])), sorted(re.findall(r"{\d}", v)), (lang, k))
+
+    def test_multilingual_detection(self):
+        for text in ("远程代码执行漏洞", "リモートコード実行の脆弱性", "удалённое выполнение кода", "ejecución remota de código",
+                     "Schwachstelle mit Rechteausweitung", "hameçonnage"):
+            self.assertGreaterEqual(self.lob.score(text)[0], 3, text)
+        self.assertEqual(self.lob.score("Recette de crêpes, jeu multijoueur, facture")[0], 0)
+
+    def test_cli_auto(self):
+        proj = self.home / "sec"
+        proj.mkdir()
+
+        def cli(*args):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(main(["--home", str(self.home), *args]), 0)
+            return out.getvalue()
+        before = snapshot(self.claude)
+        for lang in LOCALES:
+            cli("--lang", lang, "scan")
+        cli("auto", "--dry-run")
+        self.assertEqual(before, snapshot(self.claude))
+        cli("auto", "--to", str(proj))
+        after = snapshot(self.claude)
+        self.assertNotEqual(before, after)
+        cli("auto", "--to", str(proj))
+        cli("auto")
+        self.assertEqual(after, snapshot(self.claude))
+
+    def test_run_is_clean(self):
+        with mock.patch("shutil.which", return_value="claude"), mock.patch("subprocess.call", return_value=0) as call:
+            main(["run", "--", "--model", "x"])
+        self.assertEqual(call.call_args.args[0], ["claude", "--strict-mcp-config", "--model", "x"])
+        self.assertEqual(call.call_args.kwargs["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1")
+
+    def test_web_guards(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        port = srv.server_address[1]
+        srv.RequestHandlerClass = make_handler(self.lob, "tok", port)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        def call(path, headers=None, body=None):
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers or {},
+                                         data=json.dumps(body).encode() if body is not None else None)
+            try:
+                with urllib.request.urlopen(req) as r:
+                    return r.status, r.read()
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, e.read()
+        try:
+            self.assertEqual(call("/")[0], 200)
+            self.assertEqual(call("/api/state")[0], 403)
+            self.assertEqual(call("/", {"Host": "evil.test"})[0], 403)
+            ok = {"X-Token": "tok"}
+            self.assertEqual(call("/api/state", ok)[0], 200)
+            self.assertEqual(call("/api/cut", ok, {"ids": self.ids("No jamming")})[0], 409)
+            self.assertEqual(call("/api/cut", ok, [])[0], 400)
+            code, raw = call("/api/cut", ok, {"ids": self.ids("Acme")})
+            self.assertEqual(code, 200)
+            self.assertEqual(call("/api/restore", ok, {"id": json.loads(raw)["id"]})[0], 200)
+            self.assertEqual(call("/api/restore", ok, {"id": "../../x"})[0], 409)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

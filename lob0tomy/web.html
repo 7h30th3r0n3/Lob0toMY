@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lob0toMY</title>
+<style>
+:root { color-scheme: light dark; --bg: light-dark(#f3f5f4, #141817); --panel: light-dark(#fff, #1d2322);
+  --ink: light-dark(#17201e, #e4ebe9); --dim: light-dark(#5b6966, #93a29e); --line: light-dark(#d5dcda, #323b39);
+  --accent: light-dark(#0b6b5b, #4cc2ab); --on: light-dark(#fff, #0d1513); --hot: light-dark(#b3261e, #ff8f85); }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.45 system-ui, sans-serif; }
+header, .bar { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; padding: 12px 20px; }
+header { border-bottom: 1px solid var(--line); }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 16px; margin: 0 0 8px; }
+.bar { position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--line); z-index: 1; }
+main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 20px; padding: 16px 20px; align-items: start; }
+button, input, select { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; }
+input[type=checkbox] { width: 18px; height: 18px; margin: 0; padding: 0; accent-color: var(--accent); }
+button { cursor: pointer; }
+button.main { background: var(--accent); color: var(--on); border-color: var(--accent); font-weight: 600; }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.dim { color: var(--dim); font-size: 13px; }
+.row { display: grid; grid-template-columns: 26px 44px minmax(0, 1fr); gap: 8px; align-items: center; padding: 8px 10px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.row.sel { box-shadow: inset 3px 0 var(--accent); }
+.score { font-variant-numeric: tabular-nums; font-weight: 700; text-align: right; }
+.flag .score { color: var(--hot); }
+.open { all: unset; cursor: pointer; overflow-wrap: anywhere; }
+.open:focus-visible { outline: 2px solid var(--accent); }
+.open b { display: block; }
+aside { position: sticky; top: 72px; max-height: calc(100vh - 90px); overflow: auto; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; margin-bottom: 14px; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, monospace; margin: 10px 0; }
+mark { background: light-dark(#ffd9a8, #6b4310); color: inherit; }
+.op { display: flex; gap: 10px; justify-content: space-between; align-items: center; padding: 6px 0; }
+#msg { min-height: 1.4em; padding: 8px 20px 0; }
+#msg.err { color: var(--hot); }
+@media (max-width: 800px) { main { grid-template-columns: minmax(0, 1fr); } aside { position: static; max-height: none; } }
+</style>
+</head>
+<body>
+<header><h1>Lob0toMY</h1><span class="dim" id="sum"></span><select id="lang" aria-label="Language"></select></header>
+<div class="bar">
+  <label><span data-t="profile"></span> <select id="profile"></select></label>
+  <input id="q" type="search" data-p="filter">
+  <label><input type="checkbox" id="all"> <span data-t="show_all"></span></label>
+  <button id="pick" data-t="pick"></button>
+  <button id="cut" class="main" disabled></button>
+  <input id="to" data-p="folder">
+  <button id="move" data-t="move" disabled></button>
+</div>
+<div id="msg" role="status"></div>
+<main>
+  <div id="list"></div>
+  <aside>
+    <section id="detail"></section>
+    <section id="mcpbox" hidden><h2 data-t="mcp"></h2><div id="mcp"></div></section>
+    <section><h2 data-t="history"></h2><div id="hist"></div></section>
+  </aside>
+</main>
+<script>
+const $ = id => document.getElementById(id), token = location.hash.slice(1);
+let lang = null, state = null, picked = new Set(), current = null;
+function el(tag, props = {}, ...kids) { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; }
+const t = (k, ...a) => state.locales[lang][k].replace(/\{(\d)\}/g, (_, i) => a[i]);
+function say(text, err) { $('msg').textContent = text; $('msg').className = err ? 'err' : ''; }
+async function api(path, body) {
+  const r = await fetch(path, { method: body ? 'POST' : 'GET', headers: { 'X-Token': token, 'X-Lang': lang || '' }, body: body && JSON.stringify(body) });
+  const d = await r.json(); if (!r.ok) throw new Error(d.error); return d;
+}
+const flagged = e => { const n = state.profiles[$('profile').value]; return e.line_score >= n || e.file_score >= n * state.fileFactor; };
+function visible() {
+  const q = $('q').value.toLowerCase();
+  return state.entries.filter(e => ($('all').checked || flagged(e)) && (!q || (e.title + e.text + e.source).toLowerCase().includes(q)));
+}
+function buttons() { $('cut').disabled = !picked.size; $('move').disabled = !picked.size || !$('to').value.trim();
+  $('cut').textContent = t('cut') + (picked.size ? ` (${picked.size})` : ''); }
+function list() {
+  const rows = visible().map(e => {
+    const box = el('input', { type: 'checkbox', checked: picked.has(e.id), disabled: !!e.protected, ariaLabel: e.title });
+    box.onchange = () => { box.checked ? picked.add(e.id) : picked.delete(e.id); buttons(); };
+    const info = e.protected ? t('protected') + ': ' + t(e.protected) : e.hits.map(h => h.label).join(', ');
+    const open = el('button', { className: 'open' }, el('b', { textContent: e.title }), el('span', { className: 'dim', textContent: info }));
+    open.onclick = () => { current = e.id; list(); detail(); };
+    return el('div', { className: 'row' + (flagged(e) ? ' flag' : '') + (current === e.id ? ' sel' : '') }, box,
+      el('span', { className: 'score', textContent: Math.max(e.line_score, Math.floor(e.file_score / state.fileFactor)), title: `${e.line_score} / ${e.file_score}` }), open);
+  });
+  $('list').replaceChildren(...(rows.length ? rows : [el('p', { className: 'dim', textContent: t('none') })]));
+  const f = state.entries.filter(flagged);
+  $('sum').textContent = t('summary', f.length, state.entries.length, f.filter(e => e.protected).length);
+  buttons();
+}
+function highlight(text, hits) {
+  const words = [...new Set(hits.map(h => h.match).filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (!words.length) return [text];
+  const rx = new RegExp('(' + words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') + ')', 'gi');
+  return text.split(rx).map((s, i) => i % 2 ? el('mark', { textContent: s }) : s);
+}
+function detail() {
+  const e = state.entries.find(x => x.id === current);
+  if (!e) return $('detail').replaceChildren(el('span', { className: 'dim', textContent: t('click') }));
+  const kids = [el('h2', { textContent: e.title }), el('div', { className: 'dim', textContent: `${e.id} · ${e.file || e.source}` })];
+  const mine = e.protected === 'allowed';
+  if (!e.protected || mine) {
+    const b = el('button', { textContent: mine ? t('unkeep') : t('keep') });
+    b.onclick = () => act('/api/allow', { id: e.id, on: !mine }); kids.push(b);
+  }
+  if (e.text) kids.push(el('pre', {}, ...highlight(e.text, e.hits)));
+  if (e.body) kids.push(el('pre', {}, ...highlight(e.body, e.hits)));
+  $('detail').replaceChildren(...kids);
+}
+function side() {
+  $('mcpbox').hidden = !state.mcp.length;
+  $('mcp').replaceChildren(...state.mcp.map(m => el('p', { textContent: `${m.name} (${m.scope}): ${m.labels.join(', ')}. ${t('mcp_hint')}` })));
+  $('hist').replaceChildren(...(state.history.length ? state.history.map(o => {
+    const b = el('button', { textContent: t('restore'), disabled: o.restored });
+    b.onclick = () => act('/api/restore', { id: o.id });
+    return el('div', { className: 'op', title: o.titles.join('\n') }, el('span', {}, `${o.date} (${o.titles.length})`, el('div', { className: 'dim', textContent: (o.restored ? '✓ ' + t('restored', '') : '') + (o.dest ? '→ ' + o.dest : t('cut')) })), b);
+  }) : [el('span', { className: 'dim', textContent: t('no_op') })]));
+}
+async function load() {
+  state = await api('/api/state');
+  if (!$('profile').options.length) $('profile').append(...Object.entries(state.profiles).map(([k, v]) => el('option', { value: k, textContent: `${k} (${v})` })));
+  if (!lang) {
+    const saved = localStorage.getItem('lang');
+    lang = saved in state.locales ? saved : state.lang;
+    $('lang').append(...Object.entries(state.locales).map(([k, v]) => el('option', { value: k, textContent: v._name, selected: k === lang })));
+  }
+  const ok = new Set(state.entries.filter(e => !e.protected).map(e => e.id)); picked = new Set([...picked].filter(i => ok.has(i)));
+  render();
+}
+function render() {
+  document.documentElement.lang = lang;
+  document.querySelectorAll('[data-t]').forEach(n => n.textContent = t(n.dataset.t));
+  document.querySelectorAll('[data-p]').forEach(n => n.placeholder = n.ariaLabel = t(n.dataset.p));
+  list(); detail(); side();
+}
+async function act(path, body) { try { await api(path, body); await load(); say(t('saved')); } catch (e) { say(e.message, true); } }
+$('profile').onchange = $('q').oninput = $('all').onchange = () => list();
+$('to').oninput = buttons;
+$('lang').onchange = () => { lang = $('lang').value; localStorage.setItem('lang', lang); say(''); render(); };
+$('pick').onclick = () => { visible().filter(e => flagged(e) && !e.protected && e.kind === 'memory').forEach(e => picked.add(e.id)); list(); };
+$('cut').onclick = () => act('/api/cut', { ids: [...picked] });
+$('move').onclick = () => act('/api/cut', { ids: [...picked], to: $('to').value.trim() });
+load().catch(e => say(e.message, true));
+</script>
+</body>
+</html>

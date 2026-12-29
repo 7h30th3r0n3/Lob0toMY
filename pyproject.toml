@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lob0tomy"
+version = "0.1.0"
+description = "Keep security-work context out of your AI agent's everyday memory"
+readme = "README.md"
+requires-python = ">=3.9"
+
+[project.scripts]
+lob0tomy = "lob0tomy.core:main"
+
+[tool.setuptools]
+packages = ["lob0tomy"]
+
+[tool.setuptools.package-data]
+lob0tomy = ["*.html", "*.json"]
