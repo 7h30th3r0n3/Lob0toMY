@@ -37,7 +37,7 @@ You do pentest, biology, cryptography or model research, and your agent remember
 
 Lob0toMY finds those memories and moves them to a dedicated project, or quarantines them. Everyday sessions become everyday sessions again. Only `test` and `run` contact a model, through the agent you already have installed.
 
-In the demo, the agent window is a mock-up and the memories are made up. The replies and the `test` output come from real runs, and the list of moved notes is shortened.
+In the demo, the agent window and the memory panel are mock-ups and the notes are made up. The reply and the `test` result come from real runs.
 
 ## Install
 
