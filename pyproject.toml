@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lob0tomy-cli"
-version = "0.3.1"
+version = "0.3.2"
 description = "Find the memories that make your AI agent flag harmless questions, and move them out of the way"
 readme = "README.md"
 requires-python = ">=3.9"

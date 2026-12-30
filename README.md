@@ -166,7 +166,7 @@ Add `--dry-run` to see the difference first. If an entry is still risky after tr
 
 `scan`, `auto`, `cut` and `check` accept `--profile thorough|strict|normal|loose` or `--threshold N`, `--flag` and `--model`. `--lang` works anywhere. Other global options go before the command: `--home DIR` (work on a copy), `--project DIR` (also read that project's instruction files).
 
-Languages: English, French, Spanish, German, Portuguese, Russian, Chinese, Japanese. The system language is used by default; override it with `--lang` or `LOB0TOMY_LANG`.
+Languages: English, French, Spanish, German, Portuguese, Russian, Chinese, Japanese. English is the default; pick another with `--lang fr` or by setting `LOB0TOMY_LANG`.
 
 ## What is scanned
 

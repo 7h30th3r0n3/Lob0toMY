@@ -557,6 +557,10 @@ class Tests(unittest.TestCase):
     def test_languages(self):
         with mock.patch.dict(os.environ, {"LOB0TOMY_LANG": "German_Germany.1252"}):
             self.assertEqual(pick_lang(), "de")
+            self.assertEqual(pick_lang("fr"), "fr")
+        with mock.patch.dict(os.environ, {"LANG": "fr_FR.UTF-8", "LC_ALL": "fr_FR.UTF-8"}):
+            os.environ.pop("LOB0TOMY_LANG", None)
+            self.assertEqual(pick_lang(), "en")
         for lang in LOCALES:
             for cmd in ([], ["auto"], ["cut"], ["test"]):
                 with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as c:

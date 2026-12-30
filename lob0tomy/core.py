@@ -7,7 +7,6 @@ import argparse
 import difflib
 import hashlib
 import json
-import locale
 import os
 import re
 import secrets
@@ -77,9 +76,8 @@ def tr(lang, key, *args):
 
 
 def pick_lang(wanted=None):
-    env = [wanted, os.environ.get("LOB0TOMY_LANG"), os.environ.get("LC_ALL"),
-           os.environ.get("LC_MESSAGES"), os.environ.get("LANG"), locale.getlocale()[0]]
-    for value in env:
+    # English unless a language is asked for: the system language is not used.
+    for value in (wanted, os.environ.get("LOB0TOMY_LANG")):
         if value:
             code = NAMES.get(re.split(r"[_ .(]", value.lower())[0], value[:2].lower())
             return code if code in LOCALES else "en"
